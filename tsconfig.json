@@ -1,0 +1,20 @@
+{
+  "compilerOptions": {
+    "target": "es2023",
+    "lib": ["es2023"],
+    "module": "nodenext",
+    "moduleResolution": "nodenext",
+    "strict": true,
+    "noEmit": true,
+    "allowImportingTsExtensions": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "types": ["node"],
+
+    // The agent's generated code is executed by Node's native type stripping,
+    // which cannot handle enums, namespaces, or parameter properties. This flag
+    // makes those a compile error, so anything that typechecks is guaranteed to run.
+    "erasableSyntaxOnly": true
+  },
+  "include": ["src/**/*.ts", "sandbox/**/*.ts", "sandbox/**/*.d.ts"]
+}
