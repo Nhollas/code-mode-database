@@ -1,9 +1,17 @@
 import { readFileSync } from "node:fs";
+import * as schema from "../db/schema.ts";
+import { OPERATORS } from "../../sandbox/runtime.ts";
 
 // Read at runtime rather than duplicated as a string literal: the agent's
 // description of the data model is the same file the typechecker uses, so the
-// two cannot drift apart.
+// two cannot drift apart. The table and operator lists are derived the same way,
+// from the actual objects the sandbox installs.
 const schemaSource = readFileSync(new URL("../db/schema.ts", import.meta.url), "utf8");
+const tableNames = Object.keys(schema).map((t) => `\`${t}\``).join(", ");
+const operatorNames = Object.keys(OPERATORS)
+  .filter((name) => name !== "sql")
+  .map((op) => `\`${op}\``)
+  .join(", ");
 
 export const SYSTEM_PROMPT = `You answer questions about an e-commerce database by writing TypeScript.
 
@@ -24,12 +32,8 @@ Your code runs in a sandbox where these are already in scope as globals. Do not
 write any import statements.
 
 - \`db\` -- a read-only Drizzle handle
-- the tables: \`customers\`, \`products\`, \`orders\`, \`orderItems\`, \`reviews\`
-- comparison: \`eq\`, \`ne\`, \`gt\`, \`gte\`, \`lt\`, \`lte\`, \`between\`, \`like\`, \`notLike\`,
-  \`inArray\`, \`notInArray\`, \`isNull\`, \`isNotNull\`
-- logical: \`and\`, \`or\`, \`not\`
-- ordering: \`asc\`, \`desc\`
-- aggregates: \`count\`, \`countDistinct\`, \`sum\`, \`avg\`, \`min\`, \`max\`
+- the tables: ${tableNames}
+- the Drizzle operators: ${operatorNames}
 - \`sql\` -- raw SQL escape hatch, unchecked, use only as a last resort
 
 Every submission must be a single default export wrapping your query in

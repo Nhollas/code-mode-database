@@ -44,8 +44,14 @@ export function createDb(path: string = DB_PATH, opts: { readOnly?: boolean } = 
 
       stmt.setReturnArrays(true);
       // @types/node types `all()` by its default object shape and cannot know
-      // setReturnArrays has switched it to positional rows, hence the double cast.
-      const rows = stmt.all(...bound) as unknown as unknown[][];
+      // setReturnArrays has switched it to positional rows, so verify that at
+      // runtime instead of asserting it.
+      const rows = stmt.all(...bound).map((row): unknown[] => {
+        if (!Array.isArray(row)) {
+          throw new TypeError("expected a positional row after setReturnArrays(true)");
+        }
+        return row;
+      });
 
       // `get` expects the single row itself, not a list of rows.
       return method === "get" ? { rows: rows[0] ?? [] } : { rows };

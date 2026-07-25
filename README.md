@@ -26,10 +26,10 @@ the loop. Putting the compiler in the loop is the part this repo is exploring.
 
 ```bash
 npm install
-npm run seed          # builds data/shop.db from a fixed seed
+npm run seed          # rebuilds data/shop.db from checked-in fixture rows
 npm run diagnostics   # shows what the agent sees for broken queries — costs nothing
 npm run ask "Which product has generated the most revenue?"
-node scripts/run-suite.ts   # the full question set (calls the model repeatedly)
+npm run suite         # the full question set (calls the model repeatedly)
 ```
 
 Authentication comes from the Claude Code CLI, so no API key is needed. If you get
@@ -43,19 +43,48 @@ Set `MODEL=opus` to change the model; the default is Sonnet.
 src/db/schema.ts      Drizzle schema. Also pasted verbatim into the system prompt,
                       so the model's map and the typechecker's territory cannot diverge.
 src/db/client.ts      Drizzle over node:sqlite via the sqlite-proxy driver.
-sandbox/globals.d.ts  What agent code may reference: db, tables, operators, query<T>().
-sandbox/query.ts      Scratch file. Overwritten by each attempt, typechecked, then run.
-sandbox/runner.ts     Child-process entry that executes the scratch file.
-src/harness/          typecheck.ts (compiler) and execute.ts (the gate + the runner).
+sandbox/runtime.ts    The OPERATORS object: the single list of what agent code may use.
+sandbox/globals.d.ts  What agent code may reference, typed off OPERATORS so the
+                      declared surface and the provided surface cannot drift.
+sandbox/query.ts      Scratch file. Overwritten by each attempt, then typechecked.
+sandbox/interpret.ts  The executor: an AST-walking interpreter.
+src/harness/          typecheck.ts (compiler) and execute.ts (the gate).
 src/agent/            System prompt and the Agent SDK session.
 ```
+
+The harness and CLI are written with [Effect](https://effect.website) (v3):
+
+- **`Typechecker` is a scoped service.** The TS7 compiler server is acquired with
+  `Effect.acquireRelease`, reused across every check in a run, and closed exactly
+  once when the program's scope ends — no manual dispose calls threaded through
+  callers.
+- **Failures live on the error channel.** `interpret` returns
+  `Effect<unknown, InterpretError>` where `InterpretError` is a union of tagged
+  errors — `ParseError`, `UnsupportedNodeError`, `SandboxViolation`,
+  `StepBudgetExceeded`, `NoDefaultExport`, `QueryRuntimeError` — so every way the
+  sandbox can reject code is a type, not a thrown exception. `execute` folds
+  those (plus compile failures and a 10s deadline) into the tool result the model
+  sees; `execute` itself cannot fail. SDK-level failures (auth, network) surface
+  as a typed `AgentError` the CLI catches — which replaced a
+  `process.on("uncaughtException")` hack that existed only to stop Node printing
+  kilobytes of minified SDK bundle.
+- **The walker's inner loop stays synchronous.** Effect owns the interpreter's
+  *boundary*, not its evaluator: wrapping each of the ~100k budgeted node
+  evaluations in an Effect would add allocation per step without changing what
+  can go wrong. The environment map is still the only world agent code can see.
+
+Typechecking runs on TypeScript 7 (tsgo) patched with the
+[Effect language service](https://github.com/Effect-TS/language-service) via
+`effect-tsgo patch` (wired to `npm prepare`), so Effect-specific diagnostics —
+floating effects, missing context, missing error handling — show up in the
+editor and in `npm run typecheck`.
 
 Three decisions worth explaining:
 
 **Globals, not imports.** Agent code references `db` and `products` as globals. The
 file it writes is therefore byte-identical to the file that is compiled and the
-file that is run — no injected preamble, so no line-number remapping between the
-diagnostics reported and the code the model actually wrote.
+file that is interpreted — no injected preamble, so no line-number remapping
+between the diagnostics reported and the code the model actually wrote.
 
 **One tool, not two.** There is no separate `typecheck` tool. `execute` compiles
 first and refuses to run on error, returning the diagnostics as a failed tool
@@ -116,12 +145,34 @@ rather than numbers, and need `.mapWith(Number)`. That is exactly the kind of
 thing the type error should teach, so leaving it out tests whether the feedback
 loop works instead of assuming it.
 
+## Execution: an interpreter, not a sandbox
+
+Compiled code is never handed to a JS engine. It is executed by an AST-walking
+interpreter (`sandbox/interpret.ts`): the code is parsed (types stripped via
+Node's built-in `stripTypeScriptTypes`, which preserves positions) and each node
+is evaluated by our own code rather than by V8. The program can only touch what
+the interpreter's environment map contains -- there is no `fetch`, no `process`,
+no prototype chain to escape through, because that world simply does not exist.
+Isolation by construction rather than containment (the smolagents / opencode
+school), and it runs in ~15ms, since there is no process to boot. Drizzle and
+SQLite still run natively -- the interpreter only evaluates the agent's glue
+code and calls into them on its behalf.
+
+The interpreter implements only the expression subset a Drizzle query needs
+(~15 node types; no loops, no `if`, no function declarations); anything else
+throws an `UnsupportedNodeError` naming the construct, so eval runs double as a
+survey of what the real subset is. A full suite run -- including a model-written
+CTE with tagged `sql` templates -- hit zero unsupported constructs.
+
 ## Honest limitations
 
-- **The sandbox is a fence, not a sandbox.** The child process runs under Node's
-  permission model with filesystem reads scoped to the project, plus a 5s timeout
-  and a read-only database handle. Node's permission model has no network flag, so
-  generated code could still make network calls. Real isolation needs a container.
+- **The interpreter's correctness is its security boundary.** There is no V8
+  isolate underneath; a semantic mistake in `interpret.ts` (an unblocked
+  prototype hop, a coercion surprise) is a potential escape. It has had one
+  afternoon of adversarial attention, not a decade. The step budget bounds
+  interpreted work and `execute` imposes a 10-second `Effect.timeoutFail`, but
+  the deadline can only fire between async steps — a pathological query still
+  blocks on the synchronous SQLite call until it finishes.
 - **The `query<T>()` check is assignability, not exactness.** Declaring *fewer*
   columns than the query selects passes. Missing or wrongly-typed columns fail.
   Exact matching is possible but produces far worse error messages.

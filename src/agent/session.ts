@@ -1,7 +1,8 @@
 import { query as runAgent, tool, createSdkMcpServer } from "@anthropic-ai/claude-agent-sdk";
 import { z } from "zod";
+import { Data, Duration, Effect, Ref, Runtime, Stream } from "effect";
 import { execute, type ExecuteOutcome } from "../harness/execute.ts";
-import { disposeTypechecker } from "../harness/typecheck.ts";
+import type { Typechecker } from "../harness/typecheck.ts";
 import { SYSTEM_PROMPT } from "./prompt.ts";
 
 export interface Attempt {
@@ -24,91 +25,127 @@ export interface AskResult {
 export interface AskOptions {
   model?: string;
   maxTurns?: number;
-  /** Called as each attempt completes, for live output. */
-  onAttempt?: (attempt: Attempt) => void;
+  /** Run as each attempt completes, for live output. */
+  onAttempt?: (attempt: Attempt) => Effect.Effect<void>;
 }
 
-export async function ask(question: string, opts: AskOptions = {}): Promise<AskResult> {
-  const attempts: Attempt[] = [];
-  const started = performance.now();
+/**
+ * The Agent SDK surfaces failures (auth, network, the CLI itself) by throwing
+ * out of its async iterator; this carries them on the error channel instead.
+ */
+export class AgentError extends Data.TaggedError("AgentError")<{
+  readonly message: string;
+  readonly cause: unknown;
+}> {}
 
-  const executeTool = tool(
-    "execute",
-    "Typecheck and run TypeScript against the database. Returns the resulting rows, " +
-      "or the compiler errors if the code does not compile (in which case nothing runs).",
-    {
-      code: z
-        .string()
-        .describe(
-          "TypeScript source. Must be a single `export default query<T>(...)` statement. No imports.",
+export function ask(
+  question: string,
+  opts: AskOptions = {},
+): Effect.Effect<AskResult, AgentError, Typechecker> {
+  const session = Effect.gen(function* () {
+    const attempts = yield* Ref.make<Attempt[]>([]);
+
+    // The SDK calls tool handlers as plain promise-returning functions, outside
+    // any fiber. Capture the runtime here so the handler can run effects that
+    // still see this session's context (the Typechecker) and its interruption.
+    const runtime = yield* Effect.runtime<Typechecker>();
+
+    const executeTool = tool(
+      "execute",
+      "Typecheck and run TypeScript against the database. Returns the resulting rows, " +
+        "or the compiler errors if the code does not compile (in which case nothing runs).",
+      {
+        code: z
+          .string()
+          .describe(
+            "TypeScript source. Must be a single `export default query<T>(...)` statement. No imports.",
+          ),
+      },
+      (args) =>
+        Runtime.runPromise(runtime)(
+          Effect.gen(function* () {
+            const result = yield* execute(args.code);
+            const attempt = yield* Ref.modify(attempts, (all): [Attempt, Attempt[]] => {
+              const next: Attempt = {
+                n: all.length + 1,
+                code: args.code,
+                outcome: result.outcome,
+                result: result.message,
+                durationMs: result.durationMs,
+              };
+              return [next, [...all, next]];
+            });
+            yield* opts.onAttempt?.(attempt) ?? Effect.void;
+
+            return {
+              content: [{ type: "text" as const, text: result.message }],
+              // Marks a failed compile as a failed call rather than as odd-looking
+              // data, so the model treats it as something to fix.
+              isError: result.outcome !== "ok",
+            };
+          }),
         ),
-    },
-    async (args) => {
-      const result = await execute(args.code);
-      const attempt: Attempt = {
-        n: attempts.length + 1,
-        code: args.code,
-        outcome: result.outcome,
-        result: result.message,
-        durationMs: result.durationMs,
-      };
-      attempts.push(attempt);
-      opts.onAttempt?.(attempt);
+      // Only one tool exists, so deferring its schema behind tool search would
+      // just cost a turn to look it up.
+      { alwaysLoad: true, annotations: { readOnlyHint: true } },
+    );
 
-      return {
-        content: [{ type: "text", text: result.message }],
-        // Marks a failed compile as a failed call rather than as odd-looking
-        // data, so the model treats it as something to fix.
-        isError: result.outcome !== "ok",
-      };
-    },
-    // Only one tool exists, so deferring its schema behind tool search would
-    // just cost a turn to look it up.
-    { alwaysLoad: true, annotations: { readOnlyHint: true } },
-  );
+    const server = createSdkMcpServer({
+      name: "db",
+      version: "1.0.0",
+      tools: [executeTool],
+    });
 
-  const server = createSdkMcpServer({
-    name: "db",
-    version: "1.0.0",
-    tools: [executeTool],
+    const messages = Stream.fromAsyncIterable(
+      runAgent({
+        prompt: question,
+        options: {
+          systemPrompt: SYSTEM_PROMPT,
+          mcpServers: { db: server },
+          allowedTools: ["mcp__db__execute"],
+          // Strip every built-in tool. The agent's only capability is writing code.
+          tools: [],
+          // Do not load ~/.claude, project settings, or CLAUDE.md. Without this the
+          // developer's own global instructions leak in and contaminate the run.
+          settingSources: [],
+          maxTurns: opts.maxTurns ?? 8,
+          model: opts.model ?? "sonnet",
+        },
+      }),
+      (cause) =>
+        new AgentError({
+          message: cause instanceof Error ? cause.message : String(cause),
+          cause,
+        }),
+    );
+
+    const initial: { answer: string; turns: number; costUsd: number | undefined } = {
+      answer: "",
+      turns: 0,
+      costUsd: undefined,
+    };
+    const outcome = yield* Stream.runFold(
+      messages,
+      initial,
+      (acc, message) =>
+        message.type === "result"
+          ? {
+              answer: message.subtype === "success" ? message.result : acc.answer,
+              turns: message.num_turns,
+              costUsd: message.total_cost_usd,
+            }
+          : acc,
+    );
+
+    return { ...outcome, attempts: yield* Ref.get(attempts) };
   });
 
-  let answer = "";
-  let turns = 0;
-  let costUsd: number | undefined;
-
-  try {
-    for await (const message of runAgent({
-      prompt: question,
-      options: {
-        systemPrompt: SYSTEM_PROMPT,
-        mcpServers: { db: server },
-        allowedTools: ["mcp__db__execute"],
-        // Strip every built-in tool. The agent's only capability is writing code.
-        tools: [],
-        // Do not load ~/.claude, project settings, or CLAUDE.md. Without this the
-        // developer's own global instructions leak in and contaminate the run.
-        settingSources: [],
-        maxTurns: opts.maxTurns ?? 8,
-        model: opts.model ?? "sonnet",
-      },
-    })) {
-      if (message.type === "result") {
-        turns = message.num_turns;
-        costUsd = message.total_cost_usd;
-        if (message.subtype === "success") answer = message.result;
-      }
-    }
-  } finally {
-    disposeTypechecker();
-  }
-
-  return {
-    question,
-    answer,
-    attempts,
-    turns,
-    costUsd,
-    wallMs: Math.round(performance.now() - started),
-  };
+  return session.pipe(
+    Effect.timed,
+    Effect.map(([elapsed, outcome]) => ({
+      question,
+      ...outcome,
+      wallMs: Math.round(Duration.toMillis(elapsed)),
+    })),
+  );
 }

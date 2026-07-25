@@ -1,13 +1,11 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
-import { typecheck, formatDiags, PROJECT_ROOT } from "./typecheck.ts";
+import { Data, Duration, Effect } from "effect";
+import { Typechecker, formatDiags, PROJECT_ROOT } from "./typecheck.ts";
+import { interpret } from "../../sandbox/interpret.ts";
 
 const QUERY_FILE = join(PROJECT_ROOT, "sandbox/query.ts");
-const RUNNER = join(PROJECT_ROOT, "sandbox/runner.ts");
-const DB_PATH = join(PROJECT_ROOT, "data/shop.db");
 
-const TIMEOUT_MS = 5_000;
 const MAX_ROWS = 50;
 const MAX_RESULT_CHARS = 4_000;
 
@@ -21,6 +19,16 @@ export interface ExecuteResult {
   rowCount?: number;
   durationMs: number;
 }
+
+/** The query did not finish inside the deadline. */
+class ExecuteTimeout extends Data.TaggedError("ExecuteTimeout")<{
+  readonly message: string;
+}> {}
+
+// Generous: a healthy query interprets in ~15ms. Note the deadline can only
+// fire between async steps -- the synchronous SQLite call itself cannot be
+// preempted (see the README's limitations section).
+const DEADLINE = "10 seconds";
 
 function renderRows(rows: unknown[]): string {
   const total = rows.length;
@@ -46,99 +54,58 @@ function renderRows(rows: unknown[]): string {
   return json + note;
 }
 
-function runChild(): Promise<{ stdout: string; stderr: string; timedOut: boolean }> {
-  return new Promise((resolve) => {
-    const child = spawn(
-      process.execPath,
-      [
-        // Node's permission model. It confines the filesystem; it does not
-        // restrict network access, so this is a fence rather than a true sandbox.
-        "--permission",
-        `--allow-fs-read=${PROJECT_ROOT}`,
-        RUNNER,
-        QUERY_FILE,
-        DB_PATH,
-      ],
-      { cwd: PROJECT_ROOT, stdio: ["ignore", "pipe", "pipe"] },
-    );
-
-    let stdout = "";
-    let stderr = "";
-    let timedOut = false;
-
-    child.stdout.on("data", (c) => (stdout += c));
-    child.stderr.on("data", (c) => (stderr += c));
-
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill("SIGKILL");
-    }, TIMEOUT_MS);
-
-    child.on("close", () => {
-      clearTimeout(timer);
-      resolve({ stdout, stderr, timedOut });
-    });
-  });
-}
-
 /**
- * Typechecks agent-authored code and, only if it compiles, runs it.
+ * Typechecks agent-authored code and, only if it compiles, interprets it.
  *
  * The compile step is a gate rather than a separate capability: the agent cannot
  * skip it, and a failure comes back through the same channel as any other result.
+ * Execution is the AST-walking interpreter in sandbox/interpret.ts -- the code
+ * can only touch what the interpreter's environment contains.
+ *
+ * All failure modes are expected outcomes the agent is meant to see, not
+ * application errors, so they travel the error channel only internally and are
+ * folded into an `ExecuteResult` here: the returned effect cannot fail.
  */
-export async function execute(code: string): Promise<ExecuteResult> {
-  const started = performance.now();
-  const since = () => Math.round(performance.now() - started);
+export function execute(code: string): Effect.Effect<ExecuteResult, never, Typechecker> {
+  const attempt = Effect.gen(function* () {
+    const typechecker = yield* Typechecker;
 
-  writeFileSync(QUERY_FILE, code);
+    yield* Effect.sync(() => writeFileSync(QUERY_FILE, code));
 
-  const diags = typecheck(QUERY_FILE, code);
-  if (diags.length > 0) {
-    return {
-      outcome: "type-error",
-      durationMs: since(),
-      message:
-        `Code did not compile, so it was not run. ${diags.length} type error` +
-        `${diags.length === 1 ? "" : "s"}:\n\n${formatDiags(QUERY_FILE, diags)}`,
-    };
-  }
+    const diags = yield* typechecker.check(QUERY_FILE, code);
+    if (diags.length > 0) {
+      return {
+        outcome: "type-error" as const,
+        message:
+          `Code did not compile, so it was not run. ${diags.length} type error` +
+          `${diags.length === 1 ? "" : "s"}:\n\n${formatDiags(QUERY_FILE, diags)}`,
+      };
+    }
 
-  const { stdout, stderr, timedOut } = await runChild();
+    const result = yield* interpret(code).pipe(
+      Effect.timeoutFail({
+        duration: DEADLINE,
+        onTimeout: () => new ExecuteTimeout({ message: `query did not finish within ${DEADLINE}` }),
+      }),
+    );
 
-  if (timedOut) {
-    return {
-      outcome: "runtime-error",
-      durationMs: since(),
-      message: `Query exceeded the ${TIMEOUT_MS}ms time limit and was killed.`,
-    };
-  }
+    const rows = Array.isArray(result) ? result : [result];
+    return { outcome: "ok" as const, rows, rowCount: rows.length, message: renderRows(rows) };
+  });
 
-  let parsed: { ok: boolean; rows?: unknown[]; error?: string };
-  try {
-    parsed = JSON.parse(stdout) as typeof parsed;
-  } catch {
-    return {
-      outcome: "runtime-error",
-      durationMs: since(),
-      message: `The sandbox produced no parseable result.\n${stderr.trim() || stdout.trim()}`,
-    };
-  }
-
-  if (!parsed.ok) {
-    return {
-      outcome: "runtime-error",
-      durationMs: since(),
-      message: `Code compiled but threw at runtime:\n${parsed.error}`,
-    };
-  }
-
-  const rows = Array.isArray(parsed.rows) ? parsed.rows : [parsed.rows];
-  return {
-    outcome: "ok",
-    durationMs: since(),
-    rows,
-    rowCount: rows.length,
-    message: renderRows(rows),
-  };
+  return attempt.pipe(
+    // Everything left is an InterpretError variant or the deadline: runtime
+    // territory. QueryRuntimeError keeps the underlying JS error's name
+    // (ReferenceError, TypeError, ...); sandbox-specific errors report their tag.
+    Effect.catchAll((error) =>
+      Effect.succeed({
+        outcome: "runtime-error" as const,
+        message:
+          "Code compiled but failed at runtime:\n" +
+          `${error._tag === "QueryRuntimeError" ? error.name : error._tag}: ${error.message}`,
+      }),
+    ),
+    Effect.timed,
+    Effect.map(([elapsed, result]) => ({ ...result, durationMs: Math.round(Duration.toMillis(elapsed)) })),
+  );
 }

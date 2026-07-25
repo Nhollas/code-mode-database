@@ -1,12 +1,20 @@
 // Ambient surface available to agent-authored code in sandbox/query.ts.
 //
 // These are declared as globals rather than imports for one reason: the agent's
-// code is then byte-identical to what the typechecker sees and what Node runs.
-// No injected preamble means no line-number remapping between the diagnostics we
-// report and the code the agent actually wrote.
+// code is then byte-identical to what the typechecker sees and what the
+// interpreter evaluates. No injected preamble means no line-number remapping
+// between the diagnostics we report and the code the agent actually wrote.
+//
+// Every operator is typed via `Ops`, which comes from the OPERATORS object the
+// interpreter seeds its environment from -- declaring a name here that the
+// environment does not provide is a compile error, so the declared surface and
+// the real one cannot drift apart.
 
 import type { SqliteRemoteDatabase } from "drizzle-orm/sqlite-proxy";
 import type * as schema from "../src/db/schema.ts";
+import type { OPERATORS } from "./runtime.ts";
+
+type Ops = typeof OPERATORS;
 
 declare global {
   /** Read-only Drizzle handle on the shop database. */
@@ -20,39 +28,39 @@ declare global {
   const reviews: typeof schema.reviews;
 
   // --- comparison ---
-  const eq: typeof import("drizzle-orm").eq;
-  const ne: typeof import("drizzle-orm").ne;
-  const gt: typeof import("drizzle-orm").gt;
-  const gte: typeof import("drizzle-orm").gte;
-  const lt: typeof import("drizzle-orm").lt;
-  const lte: typeof import("drizzle-orm").lte;
-  const between: typeof import("drizzle-orm").between;
-  const like: typeof import("drizzle-orm").like;
-  const notLike: typeof import("drizzle-orm").notLike;
-  const inArray: typeof import("drizzle-orm").inArray;
-  const notInArray: typeof import("drizzle-orm").notInArray;
-  const isNull: typeof import("drizzle-orm").isNull;
-  const isNotNull: typeof import("drizzle-orm").isNotNull;
+  const eq: Ops["eq"];
+  const ne: Ops["ne"];
+  const gt: Ops["gt"];
+  const gte: Ops["gte"];
+  const lt: Ops["lt"];
+  const lte: Ops["lte"];
+  const between: Ops["between"];
+  const like: Ops["like"];
+  const notLike: Ops["notLike"];
+  const inArray: Ops["inArray"];
+  const notInArray: Ops["notInArray"];
+  const isNull: Ops["isNull"];
+  const isNotNull: Ops["isNotNull"];
 
   // --- logical ---
-  const and: typeof import("drizzle-orm").and;
-  const or: typeof import("drizzle-orm").or;
-  const not: typeof import("drizzle-orm").not;
+  const and: Ops["and"];
+  const or: Ops["or"];
+  const not: Ops["not"];
 
   // --- ordering ---
-  const asc: typeof import("drizzle-orm").asc;
-  const desc: typeof import("drizzle-orm").desc;
+  const asc: Ops["asc"];
+  const desc: Ops["desc"];
 
   // --- aggregates ---
-  const count: typeof import("drizzle-orm").count;
-  const countDistinct: typeof import("drizzle-orm").countDistinct;
-  const sum: typeof import("drizzle-orm").sum;
-  const avg: typeof import("drizzle-orm").avg;
-  const min: typeof import("drizzle-orm").min;
-  const max: typeof import("drizzle-orm").max;
+  const count: Ops["count"];
+  const countDistinct: Ops["countDistinct"];
+  const sum: Ops["sum"];
+  const avg: Ops["avg"];
+  const min: Ops["min"];
+  const max: Ops["max"];
 
   /** Raw SQL escape hatch. Prefer the builder; this is unchecked. */
-  const sql: typeof import("drizzle-orm").sql;
+  const sql: Ops["sql"];
 
   /**
    * Declares the shape the query is expected to produce, and runs it.

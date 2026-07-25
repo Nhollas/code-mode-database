@@ -1,14 +1,5 @@
-
-export default query<{ productId: number; name: string; revenueCents: number }[]>(
-  db
-    .select({
-      productId: products.id,
-      name: products.name,
-      revenueCents: sql<number>`sum(${orderItems.quantity} * ${orderItems.unitPriceCents})`,
-    })
-    .from(orderItems)
-    .innerJoin(products, eq(orderItems.productId, products.id))
-    .groupBy(products.id)
-    .orderBy(desc(sql`sum(${orderItems.quantity} * ${orderItems.unitPriceCents})`))
-    .limit(5)
+// Scratch file. Overwritten on every `execute` tool call by agent-authored code.
+// Checked in with a trivial valid query so `npm run typecheck` passes at rest.
+export default query<{ id: number; name: string }[]>(
+  db.select({ id: products.id, name: products.name }).from(products).limit(1),
 );

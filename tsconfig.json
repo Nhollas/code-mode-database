@@ -14,7 +14,17 @@
     // The agent's generated code is executed by Node's native type stripping,
     // which cannot handle enums, namespaces, or parameter properties. This flag
     // makes those a compile error, so anything that typechecks is guaranteed to run.
-    "erasableSyntaxOnly": true
+    "erasableSyntaxOnly": true,
+
+    // Effect diagnostics, both in the editor and in `tsc` output (the installed
+    // TypeScript 7 binary is patched by `effect-tsgo patch` via the prepare script).
+    "plugins": [
+      {
+        "name": "@effect/language-service",
+        "includeSuggestionsInTsc": true,
+        "barrelImportPackages": ["effect"]
+      }
+    ]
   },
   "include": ["src/**/*.ts", "sandbox/**/*.ts", "sandbox/**/*.d.ts"]
 }

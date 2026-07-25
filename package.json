@@ -6,9 +6,10 @@
   "scripts": {
     "seed": "node src/db/seed.ts",
     "typecheck": "tsc --noEmit",
-    "diagnostics": "node scripts/show-diagnostics.ts",
+    "diagnostics": "node src/cli.ts --diagnostics",
     "ask": "node src/cli.ts",
-    "suite": "node scripts/run-suite.ts"
+    "suite": "node src/cli.ts --suite",
+    "prepare": "effect-tsgo patch"
   },
   "keywords": [],
   "author": "",
@@ -17,10 +18,14 @@
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.220",
     "@anthropic-ai/sdk": "^0.115.0",
+    "acorn": "^8.17.0",
     "drizzle-orm": "^0.45.2",
+    "effect": "^3.22.0",
     "zod": "^4.4.3"
   },
   "devDependencies": {
+    "@effect/language-service": "^0.87.1",
+    "@effect/tsgo": "^0.24.3",
     "@types/node": "^26.1.1",
     "typescript": "^7.0.2"
   }

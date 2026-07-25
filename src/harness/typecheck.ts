@@ -1,6 +1,7 @@
 import { fileURLToPath } from "node:url";
 import { join, relative } from "node:path";
 import { API, DiagnosticCategory, type Diagnostic } from "typescript/unstable/sync";
+import { Effect, Scope } from "effect";
 
 export const PROJECT_ROOT = fileURLToPath(new URL("../..", import.meta.url));
 const TSCONFIG = join(PROJECT_ROOT, "tsconfig.json");
@@ -24,18 +25,70 @@ export interface Diag {
   frame: string;
 }
 
-// The API spawns a compiler server process; reuse it across calls rather than
-// paying startup on every attempt.
-let api: API | undefined;
-function getApi(): API {
-  api ??= new API({ cwd: PROJECT_ROOT });
-  return api;
-}
+/**
+ * The compiler server as a scoped service.
+ *
+ * The API spawns a native tsgo process; the scope owns it, so it is reused
+ * across every `check` within a run and closed exactly once when the scope
+ * ends -- no manual dispose calls threaded through callers.
+ */
+export class Typechecker extends Effect.Service<Typechecker>()(
+  "code-mode-database/harness/Typechecker",
+  {
+    scoped: Effect.gen(function* () {
+      // Spawning the native tsgo process is the expensive part, so it is
+      // deferred to the first `check` -- paths that never compile anything
+      // (usage errors, argument validation) never pay for it. The service's
+      // scope still owns the process and closes it exactly once.
+      const scope = yield* Effect.scope;
+      const api = yield* Effect.cached(
+        Effect.acquireRelease(
+          Effect.sync(() => new API({ cwd: PROJECT_ROOT })),
+          (api) => Effect.sync(() => api.close()),
+        ).pipe(Scope.extend(scope)),
+      );
 
-export function disposeTypechecker(): void {
-  api?.close();
-  api = undefined;
-}
+      return {
+        /**
+         * Typechecks one file in the real project and returns its errors.
+         *
+         * `sourceText` must be the content already written to `file` on disk --
+         * the compiler reads from disk, and it is used here only to render code
+         * frames. A missing project is a setup defect, not a recoverable error,
+         * so it dies rather than surfacing in the error channel.
+         */
+        check: (file: string, sourceText: string): Effect.Effect<Diag[]> =>
+          Effect.map(api, (api) => {
+            const snapshot = api.updateSnapshot({
+              openProjects: [TSCONFIG],
+              fileChanges: { changed: [file] },
+            });
+
+            try {
+              const project = snapshot.getProject(TSCONFIG) ?? snapshot.getDefaultProjectForFile(file);
+              if (!project) throw new Error(`no TypeScript project covers ${file}`);
+
+              const syntactic = project.program.getSyntacticDiagnostics(file);
+              // A file that does not parse produces meaningless type errors; report only the parse failure.
+              const raw = syntactic.length > 0 ? syntactic : project.program.getSemanticDiagnostics(file);
+
+              return raw
+                .filter((d) => d.category === DiagnosticCategory.Error)
+                .slice(0, MAX_DIAGNOSTICS)
+                .map((d) => ({
+                  ...offsetToLineCol(sourceText, d.pos),
+                  code: d.code,
+                  text: summarise(d),
+                  frame: codeFrame(sourceText, d.pos, d.end),
+                }));
+            } finally {
+              snapshot.dispose();
+            }
+          }),
+      };
+    }),
+  },
+) {}
 
 function offsetToLineCol(text: string, offset: number): { line: number; column: number } {
   let line = 1;
@@ -136,40 +189,6 @@ function codeFrame(source: string, pos: number, end: number): string {
     `${gutter} | ${text}\n` +
     `${" ".repeat(gutter.length)} | ${" ".repeat(Math.max(0, column - 1))}${"~".repeat(width)}`
   );
-}
-
-/**
- * Typechecks one file in the real project and returns its errors.
- *
- * `sourceText` must be the content already written to `file` on disk -- the
- * compiler reads from disk, and it is used here only to render code frames.
- */
-export function typecheck(file: string, sourceText: string): Diag[] {
-  const snapshot = getApi().updateSnapshot({
-    openProjects: [TSCONFIG],
-    fileChanges: { changed: [file] },
-  });
-
-  try {
-    const project = snapshot.getProject(TSCONFIG) ?? snapshot.getDefaultProjectForFile(file);
-    if (!project) throw new Error(`no TypeScript project covers ${file}`);
-
-    const syntactic = project.program.getSyntacticDiagnostics(file);
-    // A file that does not parse produces meaningless type errors; report only the parse failure.
-    const raw = syntactic.length > 0 ? syntactic : project.program.getSemanticDiagnostics(file);
-
-    return raw
-      .filter((d) => d.category === DiagnosticCategory.Error)
-      .slice(0, MAX_DIAGNOSTICS)
-      .map((d) => ({
-        ...offsetToLineCol(sourceText, d.pos),
-        code: d.code,
-        text: summarise(d),
-        frame: codeFrame(sourceText, d.pos, d.end),
-      }));
-  } finally {
-    snapshot.dispose();
-  }
 }
 
 /** Formats diagnostics into the block of text handed back to the agent. */
