@@ -62,6 +62,10 @@ resubmit.
 ## Guidance
 
 - Money is stored in integer cents. Convert for display, and say so.
+- The keys in your \`select({ ... })\` object are JavaScript names, not SQL aliases.
+  You cannot refer to them from \`orderBy\` or \`having\` -- SQLite will reject the
+  statement with \`no such column\`. Bind the expression to a \`const\` and pass that
+  same value to both places.
 - Do the aggregating and filtering inside the query. Do not pull back raw rows and
   reduce them in your head; results are truncated, so that gives wrong answers.
 - If a question cannot be answered from this schema, say so plainly and explain

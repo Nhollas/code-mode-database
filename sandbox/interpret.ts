@@ -131,8 +131,28 @@ function toInterpretError(error: unknown): InterpretError {
   }
   return new QueryRuntimeError({
     name: error instanceof Error ? error.name : "Error",
-    message: error instanceof Error ? error.message : String(error),
+    message: error instanceof Error ? withCauses(error) : String(error),
   });
+}
+
+// Drizzle reports a failed statement as "Failed query: <sql>" and hangs the
+// actual SQLite complaint ("no such column: x") off `cause`. Dropping the chain
+// leaves the agent with the statement and no reason for the rejection, so the
+// diagnosis it most needs is the part it never sees.
+const MAX_CAUSE_DEPTH = 4;
+
+function withCauses(error: Error): string {
+  const parts = [error.message];
+  let current: unknown = error.cause;
+
+  for (let depth = 0; depth < MAX_CAUSE_DEPTH && current !== undefined && current !== null; depth++) {
+    const message = current instanceof Error ? current.message : String(current);
+    // Drizzle nests the same error twice in some paths; a repeat adds noise only.
+    if (message && !parts.includes(message)) parts.push(message);
+    current = current instanceof Error ? current.cause : undefined;
+  }
+
+  return parts.join("\ncaused by: ");
 }
 
 type Scope = { vars: Map<string, unknown>; parent?: Scope };
