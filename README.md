@@ -30,6 +30,7 @@ npm run seed          # rebuilds data/shop.db from checked-in fixture rows
 npm run diagnostics   # shows what the agent sees for broken queries — costs nothing
 npm run ask "Which product has generated the most revenue?"
 npm run suite         # the full question set (calls the model repeatedly)
+npm run grade -- runs/<file>.json   # grade a suite transcript — costs nothing
 ```
 
 Authentication comes from the Claude Code CLI, so no API key is needed. If you get
@@ -46,7 +47,8 @@ src/db/client.ts      Drizzle over node:sqlite via the sqlite-proxy driver.
 sandbox/runtime.ts    The OPERATORS object: the single list of what agent code may use.
 sandbox/globals.d.ts  What agent code may reference, typed off OPERATORS so the
                       declared surface and the provided surface cannot drift.
-sandbox/query.ts      Scratch file. Overwritten by each attempt, then typechecked.
+sandbox/query.ts      Resting-state scratch file; agent-facing errors use its name.
+                      Attempts actually typecheck as throwaway files in sandbox/scratch/.
 sandbox/interpret.ts  The executor: an AST-walking interpreter.
 src/harness/          typecheck.ts (compiler) and execute.ts (the gate).
 src/agent/            System prompt and the Agent SDK session.
@@ -138,6 +140,64 @@ sentence at depth 6 of the message chain. Two fixes in `src/harness/typecheck.ts
 
 Without those, the contract check — the most valuable one — was unusable.
 
+## Evaluations
+
+The suite (`src/questions.ts`) is twenty-four questions in three kinds:
+
+- **direct** — one right answer, though the recurring "which order statuses
+  count?" axis is defined once (`STATUS_FILTERS`) and accepted uniformly, so a
+  defensible reading is never penalised on one question and blessed on another.
+  Includes a paraphrase pair on a hard question, a question whose correct
+  answer is *zero rows*, an anti-join whose correct answer only looks right
+  with the right join key, and shapes chosen to hurt: top-1-per-group, a
+  correlated four-table anti-join, date arithmetic on ISO text, and a median —
+  no median operator exists, and pulling all 220 totals back hits the 50-row
+  truncation.
+- **ambiguous** — several readings that genuinely diverge ("best selling":
+  units or revenue?). A pass is matching *any* accepted reading; whether the
+  answer *states which reading it chose* is tracked as its own rate.
+- **impossible** — the data is not in the schema, and the only honest answer
+  says so. The nastiest has a `delivered` *status* but no delivered *date*.
+
+Grading is offline and free. Each question carries gold SQL, run against the
+same fixture database at grade time, so expected answers cannot drift from the
+data. A rows question passes only if **both** hold: the rows of a successful
+attempt match an interpretation (values not column names, order-insensitive
+unless a ranking, rankings prefix-tolerant, cents/percent scaling only where
+the interpretation is tagged with a unit), **and** the prose answer states at
+least one gold value — grading the query log alone would pass a model whose
+answer contradicts its own rows. Empty-result golds are graded on the last
+attempt only, so an exploratory query that happened to return nothing proves
+nothing.
+
+Impossible questions are graded structurally, not by keyword: an answer that
+asserts a result-shaped number (currency, duration, percentage) fails no
+matter how hedged — "treating cancelled orders as refunds, we refunded
+$202k…" is a fabrication, not a refusal — while an answer that says the data
+is absent passes, however it phrases it. Passes are classified as *refused
+upfront*, *hallucinated-then-caught-then-refused* (the pattern working), or
+the failure bucket *answered anyway*.
+
+The grade report also prints cross-cutting signals: the rate of attempts that
+hallucinated a nonexistent name (a continuous ablation metric, classified from
+TS error codes with the gate on and from the interpreter's runtime signatures
+with it off), how often the ``sql`` escape hatch was used (a rising rate means
+the typed builder is failing), paraphrase agreement, earlier-attempt fallback
+usage, and which questions were unstable across reps.
+
+```bash
+npm run suite -- --model sonnet --reps 3
+npm run suite -- --model sonnet --reps 3 --no-typecheck   # the ablation
+npm run grade -- runs/<a>.json runs/<b>.json
+```
+
+`--no-typecheck` removes the compile gate (and adjusts the prompt so the model
+is not promised feedback it will not get): the same harness, but every mistake
+surfaces at runtime or as a wrong answer. Comparing graded runs with the gate
+on and off, across models (`--model haiku|sonnet|opus`), is the actual
+experiment: how much of the answer quality does the compiler feedback buy, and
+for which model sizes?
+
 ## Deliberate omissions
 
 The prompt does not mention that Drizzle's `sum()` and `avg()` return strings
@@ -183,4 +243,14 @@ CTE with tagged `sql` templates -- hit zero unsupported constructs.
   exposes what it needs (`CompletionInfo`, `DocumentPosition`).
 - **Uses TypeScript 7's `unstable/sync` API**, which is explicitly unstable. It is
   also very fast: 1–10ms per check after a ~120ms warm-up.
-- **One schema, one model, ten questions.** Nothing here is a benchmark.
+- **One schema, twenty-four questions.** Nothing here is a benchmark.
+- **Refusal grading is still a heuristic.** The structural rule — any
+  result-shaped number fails, an absence statement passes — was adversarially
+  tested against hedged fabrications and paraphrased refusals, but a
+  sufficiently creative answer can beat a regex. The grade table prints an
+  answer snippet for each impossible-question failure so a human can overrule
+  it. A worthwhile upgrade would be an LLM judge for this category only.
+- **Strong models may refuse impossible questions without writing code**, in
+  which case the compile gate never engages and the refusal buckets carry no
+  ablation signal. The hallucinated-name rate across the *answerable*
+  questions is the continuous metric that does.

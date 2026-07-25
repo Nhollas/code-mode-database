@@ -1,10 +1,16 @@
-import { writeFileSync } from "node:fs";
+import { mkdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { Data, Duration, Effect } from "effect";
 import { Typechecker, formatDiags, PROJECT_ROOT } from "./typecheck.ts";
 import { interpret } from "../../sandbox/interpret.ts";
 
+// Diagnostics are rendered against this path so the agent always sees the same
+// stable file name, regardless of which scratch file was actually checked.
 const QUERY_FILE = join(PROJECT_ROOT, "sandbox/query.ts");
+// Each execute call typechecks its own throwaway file here, so concurrent runs
+// never clobber each other. The directory is gitignored and covered by tsconfig.
+const SCRATCH_DIR = join(PROJECT_ROOT, "sandbox/scratch");
 
 const MAX_ROWS = 50;
 const MAX_RESULT_CHARS = 4_000;
@@ -66,20 +72,37 @@ function renderRows(rows: unknown[]): string {
  * application errors, so they travel the error channel only internally and are
  * folded into an `ExecuteResult` here: the returned effect cannot fail.
  */
-export function execute(code: string): Effect.Effect<ExecuteResult, never, Typechecker> {
+export function execute(
+  code: string,
+  // `typecheck: false` is the eval ablation: same harness, compile gate off, so
+  // every mistake surfaces at runtime or as a wrong answer instead.
+  opts: { typecheck?: boolean } = {},
+): Effect.Effect<ExecuteResult, never, Typechecker> {
   const attempt = Effect.gen(function* () {
-    const typechecker = yield* Typechecker;
-
-    yield* Effect.sync(() => writeFileSync(QUERY_FILE, code));
-
-    const diags = yield* typechecker.check(QUERY_FILE, code);
-    if (diags.length > 0) {
-      return {
-        outcome: "type-error" as const,
-        message:
-          `Code did not compile, so it was not run. ${diags.length} type error` +
-          `${diags.length === 1 ? "" : "s"}:\n\n${formatDiags(QUERY_FILE, diags)}`,
-      };
+    if (opts.typecheck ?? true) {
+      const typechecker = yield* Typechecker;
+      const diags = yield* Effect.acquireUseRelease(
+        Effect.sync(() => {
+          const file = join(SCRATCH_DIR, `query-${randomUUID()}.ts`);
+          mkdirSync(SCRATCH_DIR, { recursive: true });
+          writeFileSync(file, code);
+          return file;
+        }),
+        (file) => typechecker.check(file, code, { newFile: true }),
+        (file) =>
+          Effect.sync(() => unlinkSync(file)).pipe(
+            Effect.zipRight(typechecker.forget(file)),
+            Effect.ignore,
+          ),
+      );
+      if (diags.length > 0) {
+        return {
+          outcome: "type-error" as const,
+          message:
+            `Code did not compile, so it was not run. ${diags.length} type error` +
+            `${diags.length === 1 ? "" : "s"}:\n\n${formatDiags(QUERY_FILE, diags)}`,
+        };
+      }
     }
 
     const result = yield* interpret(code).pipe(

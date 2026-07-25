@@ -54,14 +54,21 @@ export class Typechecker extends Effect.Service<Typechecker>()(
          *
          * `sourceText` must be the content already written to `file` on disk --
          * the compiler reads from disk, and it is used here only to render code
-         * frames. A missing project is a setup defect, not a recoverable error,
-         * so it dies rather than surfacing in the error channel.
+         * frames. Pass `newFile` when the file did not exist in the previous
+         * snapshot (per-run scratch files), so the compiler discovers it rather
+         * than re-reading a known one. A missing project is a setup defect, not
+         * a recoverable error, so it dies rather than surfacing in the error
+         * channel.
          */
-        check: (file: string, sourceText: string): Effect.Effect<Diag[]> =>
+        check: (
+          file: string,
+          sourceText: string,
+          opts: { newFile?: boolean } = {},
+        ): Effect.Effect<Diag[]> =>
           Effect.map(api, (api) => {
             const snapshot = api.updateSnapshot({
               openProjects: [TSCONFIG],
-              fileChanges: { changed: [file] },
+              fileChanges: opts.newFile ? { created: [file] } : { changed: [file] },
             });
 
             try {
@@ -84,6 +91,17 @@ export class Typechecker extends Effect.Service<Typechecker>()(
             } finally {
               snapshot.dispose();
             }
+          }),
+
+        /**
+         * Tells the compiler a scratch file is gone, so snapshots stop
+         * accumulating dead entries across a long suite run.
+         */
+        forget: (file: string): Effect.Effect<void> =>
+          Effect.map(api, (api) => {
+            api
+              .updateSnapshot({ openProjects: [TSCONFIG], fileChanges: { deleted: [file] } })
+              .dispose();
           }),
       };
     }),

@@ -3,13 +3,15 @@ import { z } from "zod";
 import { Data, Duration, Effect, Ref, Runtime, Stream } from "effect";
 import { execute, type ExecuteOutcome } from "../harness/execute.ts";
 import type { Typechecker } from "../harness/typecheck.ts";
-import { SYSTEM_PROMPT } from "./prompt.ts";
+import { systemPrompt } from "./prompt.ts";
 
 export interface Attempt {
   n: number;
   code: string;
   outcome: ExecuteOutcome;
   result: string;
+  /** The actual rows a successful run produced, before rendering/truncation. */
+  rows?: unknown[];
   durationMs: number;
 }
 
@@ -25,6 +27,11 @@ export interface AskResult {
 export interface AskOptions {
   model?: string;
   maxTurns?: number;
+  /**
+   * When false, the compile gate is off (and the prompt says so): the eval
+   * baseline for measuring what the typechecker actually buys.
+   */
+  typecheck?: boolean;
   /** Run as each attempt completes, for live output. */
   onAttempt?: (attempt: Attempt) => Effect.Effect<void>;
 }
@@ -42,6 +49,8 @@ export function ask(
   question: string,
   opts: AskOptions = {},
 ): Effect.Effect<AskResult, AgentError, Typechecker> {
+  const typecheck = opts.typecheck ?? true;
+
   const session = Effect.gen(function* () {
     const attempts = yield* Ref.make<Attempt[]>([]);
 
@@ -52,8 +61,11 @@ export function ask(
 
     const executeTool = tool(
       "execute",
-      "Typecheck and run TypeScript against the database. Returns the resulting rows, " +
-        "or the compiler errors if the code does not compile (in which case nothing runs).",
+      typecheck
+        ? "Typecheck and run TypeScript against the database. Returns the resulting rows, " +
+            "or the compiler errors if the code does not compile (in which case nothing runs)."
+        : "Run TypeScript against the database. Returns the resulting rows, or the error " +
+            "if the code fails.",
       {
         code: z
           .string()
@@ -64,13 +76,14 @@ export function ask(
       (args) =>
         Runtime.runPromise(runtime)(
           Effect.gen(function* () {
-            const result = yield* execute(args.code);
+            const result = yield* execute(args.code, { typecheck });
             const attempt = yield* Ref.modify(attempts, (all): [Attempt, Attempt[]] => {
               const next: Attempt = {
                 n: all.length + 1,
                 code: args.code,
                 outcome: result.outcome,
                 result: result.message,
+                rows: result.rows,
                 durationMs: result.durationMs,
               };
               return [next, [...all, next]];
@@ -100,7 +113,7 @@ export function ask(
       runAgent({
         prompt: question,
         options: {
-          systemPrompt: SYSTEM_PROMPT,
+          systemPrompt: systemPrompt({ typecheck }),
           mcpServers: { db: server },
           allowedTools: ["mcp__db__execute"],
           // Strip every built-in tool. The agent's only capability is writing code.

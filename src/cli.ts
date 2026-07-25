@@ -5,11 +5,14 @@ import { ask, type AskResult } from "./agent/session.ts";
 import { DB_PATH } from "./db/client.ts";
 import { QUESTIONS, type Question } from "./questions.ts";
 import { Typechecker, formatDiags, PROJECT_ROOT } from "./harness/typecheck.ts";
+import { gradeFile } from "./eval/grade.ts";
 
 // The one entry point:
-//   node src/cli.ts "<question>"       ask one question, showing every attempt
-//   node src/cli.ts --suite [filter]   run the question set, write a transcript
-//   node src/cli.ts --diagnostics      print what the agent sees for canned broken queries
+//   node src/cli.ts "<question>"           ask one question, showing every attempt
+//   node src/cli.ts --suite [filter] [--model m] [--reps n] [--no-typecheck]
+//                                          run the question set, write a transcript
+//   node src/cli.ts --grade <file...>      grade suite transcripts, spending no tokens
+//   node src/cli.ts --diagnostics          print what the agent sees for canned broken queries
 
 const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
@@ -32,7 +35,7 @@ const requireDatabase = Effect.suspend(() =>
 
 // --- ask one question, attempts shown live ---------------------------------
 
-function askOne(question: string) {
+function askOne(question: string, typecheck: boolean) {
   const badge: Record<string, string> = {
     ok: green("ok"),
     "type-error": red("type error"),
@@ -44,6 +47,7 @@ function askOne(question: string) {
 
     const result = yield* ask(question, {
       model: yield* MODEL,
+      typecheck,
       onAttempt: (attempt) =>
         Effect.gen(function* () {
           yield* Console.log(dim("─".repeat(72)));
@@ -78,55 +82,125 @@ function askOne(question: string) {
 
 // --- run the whole question set --------------------------------------------
 
-function runSuite(filter?: string) {
+interface SuiteOptions {
+  filter?: string;
+  model?: string;
+  reps: number;
+  typecheck: boolean;
+}
+
+/** `--suite [filter] [--model m] [--reps n] [--no-typecheck]` */
+function parseSuiteArgs(args: string[]): Effect.Effect<SuiteOptions, UsageError> {
   return Effect.gen(function* () {
-    const selected = filter ? QUESTIONS.filter((q) => q.id.includes(filter)) : QUESTIONS;
+    const opts: SuiteOptions = { reps: 1, typecheck: true };
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      if (arg === "--no-typecheck") {
+        opts.typecheck = false;
+      } else if (arg === "--model") {
+        opts.model = args[++i];
+      } else if (arg === "--reps") {
+        const n = Number(args[++i]);
+        if (!Number.isInteger(n) || n < 1) {
+          return yield* new UsageError({ message: `--reps wants a positive integer, got "${args[i]}"` });
+        }
+        opts.reps = n;
+      } else if (arg.startsWith("--")) {
+        return yield* new UsageError({ message: `Unknown suite flag "${arg}"` });
+      } else if (opts.filter === undefined) {
+        opts.filter = arg;
+      } else {
+        return yield* new UsageError({ message: `Unexpected argument "${arg}"` });
+      }
+    }
+    return opts;
+  });
+}
+
+function runSuite(opts: SuiteOptions) {
+  return Effect.gen(function* () {
+    const selected = opts.filter ? QUESTIONS.filter((q) => q.id.includes(opts.filter!)) : QUESTIONS;
     if (selected.length === 0) {
       return yield* new UsageError({
-        message: `No questions match "${filter}". Known ids: ${QUESTIONS.map((q) => q.id).join(", ")}`,
+        message: `No questions match "${opts.filter}". Known ids: ${QUESTIONS.map((q) => q.id).join(", ")}`,
       });
     }
 
-    const model = yield* MODEL;
-    const results: Array<{ question: Question; result: AskResult }> = [];
+    // MODEL from the environment still works; the flag wins when both are given.
+    const model = opts.model ?? (yield* MODEL);
+    const config = { model: model ?? "sonnet", typecheck: opts.typecheck, reps: opts.reps };
+    yield* Console.log(
+      `\nmodel=${config.model} typecheck=${config.typecheck} reps=${config.reps} · ${selected.length} question(s)`,
+    );
 
-    for (const question of selected) {
-      yield* write(`\n[${question.kind}] ${question.id} ... `);
-      yield* ask(question.text, { model }).pipe(
-        Effect.flatMap((result) => {
-          results.push({ question, result });
-          const rejected = result.attempts.filter((a) => a.outcome === "type-error").length;
-          return write(
-            `${result.attempts.length} attempt(s), ${rejected} rejected by the compiler, ${(result.wallMs / 1000).toFixed(1)}s\n`,
-          );
-        }),
-        // One question failing (usually the SDK, not the harness) should not
-        // sink the rest of the suite.
-        Effect.catchAll((error) => write(`FAILED: ${error.message}\n`)),
-      );
-    }
+    // Runs are independent (each execute typechecks its own scratch file), so
+    // a few can be in flight at once. Three is enough to matter for wall time
+    // without courting API rate limits. Output is one whole line per finished
+    // run rather than a streamed `id ... result` pair, which would interleave.
+    const specs = selected.flatMap((question) =>
+      Array.from({ length: opts.reps }, (_, i) => ({ question, rep: i + 1 })),
+    );
+    const runResults = yield* Effect.forEach(
+      specs,
+      ({ question, rep }) => {
+        const label = opts.reps > 1 ? ` (rep ${rep}/${opts.reps})` : "";
+        return ask(question.text, { model, typecheck: opts.typecheck }).pipe(
+          Effect.tap((result) => {
+            const rejected = result.attempts.filter((a) => a.outcome === "type-error").length;
+            return Console.log(
+              `[${question.kind}] ${question.id}${label}: ${result.attempts.length} attempt(s), ` +
+                `${rejected} rejected by the compiler, ${(result.wallMs / 1000).toFixed(1)}s`,
+            );
+          }),
+          Effect.map((result): AskResult | undefined => result),
+          // One question failing (usually the SDK, not the harness) should not
+          // sink the rest of the suite.
+          Effect.catchAll((error) =>
+            Console.log(`[${question.kind}] ${question.id}${label}: FAILED: ${error.message}`).pipe(
+              Effect.as(undefined),
+            ),
+          ),
+        );
+      },
+      { concurrency: 3 },
+    );
 
-    const firstTryClean = results.filter((r) => r.result.attempts[0]?.outcome === "ok").length;
-    const everRejected = results.filter((r) => r.result.attempts.some((a) => a.outcome === "type-error")).length;
-    const recovered = results.filter(
-      (r) => r.result.attempts.some((a) => a.outcome === "type-error") && r.result.attempts.at(-1)?.outcome === "ok",
+    // forEach preserves input order, so slicing recovers the per-question groups.
+    const results: Array<{ question: Question; runs: AskResult[] }> = selected.map(
+      (question, i) => ({
+        question,
+        runs: runResults
+          .slice(i * opts.reps, (i + 1) * opts.reps)
+          .filter((run): run is AskResult => run !== undefined),
+      }),
+    );
+
+    const allRuns = results.flatMap((r) => r.runs);
+    const firstTryClean = allRuns.filter((r) => r.attempts[0]?.outcome === "ok").length;
+    const everRejected = allRuns.filter((r) => r.attempts.some((a) => a.outcome === "type-error")).length;
+    const recovered = allRuns.filter(
+      (r) => r.attempts.some((a) => a.outcome === "type-error") && r.attempts.at(-1)?.outcome === "ok",
     ).length;
-    const totalCost = results.reduce((sum, r) => sum + (r.result.costUsd ?? 0), 0);
+    const totalCost = allRuns.reduce((sum, r) => sum + (r.costUsd ?? 0), 0);
 
     yield* Console.log(`\n${"=".repeat(74)}`);
-    yield* Console.log("id                        kind         attempts  rejected  turns  outcome");
+    yield* Console.log("id                        kind         attempts  rejected   ok/reps");
     yield* Console.log("-".repeat(74));
-    for (const { question, result } of results) {
-      const rejected = result.attempts.filter((a) => a.outcome === "type-error").length;
-      const outcome = result.attempts.at(-1)?.outcome ?? "no attempts";
+    for (const { question, runs } of results) {
+      const attempts = runs.reduce((sum, r) => sum + r.attempts.length, 0);
+      const rejected = runs.reduce(
+        (sum, r) => sum + r.attempts.filter((a) => a.outcome === "type-error").length,
+        0,
+      );
+      const ok = runs.filter((r) => r.attempts.at(-1)?.outcome === "ok").length;
       yield* Console.log(
-        `${question.id.padEnd(25)} ${question.kind.padEnd(12)} ${String(result.attempts.length).padStart(8)} ` +
-          `${String(rejected).padStart(9)} ${String(result.turns).padStart(6)}  ${outcome}`,
+        `${question.id.padEnd(25)} ${question.kind.padEnd(12)} ${String(attempts).padStart(8)} ` +
+          `${String(rejected).padStart(9)} ${`${ok}/${runs.length}`.padStart(9)}`,
       );
     }
     yield* Console.log("-".repeat(74));
     yield* Console.log(
-      `${results.length} questions · ${firstTryClean} compiled first try · ` +
+      `${allRuns.length} run(s) · ${firstTryClean} compiled first try · ` +
         `${everRejected} hit a type error · ${recovered} of those recovered · $${totalCost.toFixed(4)}`,
     );
 
@@ -134,15 +208,15 @@ function runSuite(filter?: string) {
       const outDir = join(PROJECT_ROOT, "runs");
       mkdirSync(outDir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const file = join(outDir, `${stamp}.json`);
-      writeFileSync(file, JSON.stringify({ ranAt: stamp, results }, null, 2));
+      const suffix = `${config.model}${config.typecheck ? "" : "-no-typecheck"}`;
+      const file = join(outDir, `${stamp}-${suffix}.json`);
+      writeFileSync(file, JSON.stringify({ ranAt: stamp, config, results }, null, 2));
       return file;
     });
     yield* Console.log(`\nFull transcript: ${outFile}`);
+    yield* Console.log(`Grade it with:   npm run grade -- ${outFile.replace(`${PROJECT_ROOT}/`, "")}`);
   });
 }
-
-const write = (text: string) => Effect.sync(() => void process.stdout.write(text));
 
 // --- show diagnostics for canned broken queries, no tokens spent -----------
 
@@ -223,16 +297,28 @@ const program = Effect.gen(function* () {
     yield* showDiagnostics;
   } else if (first === "--suite") {
     yield* requireDatabase;
-    yield* runSuite(rest[0]);
+    yield* runSuite(yield* parseSuiteArgs(rest));
+  } else if (first === "--grade") {
+    if (rest.length === 0) {
+      return yield* new UsageError({ message: "usage: node src/cli.ts --grade <runs/file.json...>" });
+    }
+    yield* requireDatabase;
+    for (const file of rest) {
+      yield* gradeFile(file).pipe(
+        Effect.catchTag("GradeError", (error) => Console.error(red(error.message))),
+      );
+    }
   } else {
-    const question = [first ?? "", ...rest].join(" ").trim();
+    const words = [first ?? "", ...rest].filter((w) => w !== "");
+    const typecheck = !words.includes("--no-typecheck");
+    const question = words.filter((w) => w !== "--no-typecheck").join(" ").trim();
     if (!question) {
       return yield* new UsageError({
-        message: `usage: node src/cli.ts "<question>" | --suite [id-filter] | --diagnostics`,
+        message: `usage: node src/cli.ts "<question>" [--no-typecheck] | --suite [id-filter] [--model m] [--reps n] [--no-typecheck] | --grade <file...> | --diagnostics`,
       });
     }
     yield* requireDatabase;
-    yield* askOne(question);
+    yield* askOne(question, typecheck);
   }
 });
 

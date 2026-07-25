@@ -9,6 +9,7 @@
     "diagnostics": "node src/cli.ts --diagnostics",
     "ask": "node src/cli.ts",
     "suite": "node src/cli.ts --suite",
+    "grade": "node src/cli.ts --grade",
     "prepare": "effect-tsgo patch"
   },
   "keywords": [],

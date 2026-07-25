@@ -5,9 +5,13 @@
   (floating effects, missing context/error handling) are part of the check.
 - `npm run diagnostics` exercises the whole harness without spending tokens; prefer it
   over `npm run ask` / `npm run suite` for verification.
+- `npm run grade -- runs/<file>.json` grades saved suite transcripts against the gold
+  SQL in `src/questions.ts`, also without spending tokens.
 - `sandbox/interpret.ts` is the security boundary. Do not widen the evaluated node
   subset or the environment map without treating it as a security change.
-- `sandbox/query.ts` is a scratch file overwritten by every agent attempt. Leave it
+- Agent attempts typecheck against throwaway files in `sandbox/scratch/` (gitignored),
+  so suite runs can execute concurrently. `sandbox/query.ts` is only rewritten by
+  `npm run diagnostics` and only names the file in agent-facing errors. Leave it
   checked in with its trivial valid query so `npm run typecheck` passes at rest.
 
 ## Effect

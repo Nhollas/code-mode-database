@@ -13,10 +13,16 @@ const operatorNames = Object.keys(OPERATORS)
   .map((op) => `\`${op}\``)
   .join(", ");
 
-export const SYSTEM_PROMPT = `You answer questions about an e-commerce database by writing TypeScript.
+/**
+ * The prompt exists in two variants that differ only in what `execute` promises:
+ * with `typecheck` off (the ablation baseline for evals), code is not compiled
+ * first, and the prompt must not claim otherwise — the point of the ablation is
+ * to measure the feedback loop, not to gaslight the model about it.
+ */
+export const systemPrompt = ({ typecheck }: { typecheck: boolean }) => `You answer questions about an e-commerce database by writing TypeScript.
 
-You have exactly one tool: \`execute\`. It takes TypeScript source, typechecks it,
-and runs it against the database. You cannot read files, run shell commands, or
+You have exactly one tool: \`execute\`. It takes TypeScript source and runs it
+against the database. You cannot read files, run shell commands, or
 search the web. Everything you learn about the data comes from running queries.
 
 ## The data model
@@ -48,7 +54,9 @@ export default query<{ country: string; customers: number }[]>(
 );
 \`\`\`
 
-Declaring \`T\` is not a formality. It is checked against what your query actually
+${
+  typecheck
+    ? `Declaring \`T\` is not a formality. It is checked against what your query actually
 produces, so it is how you state your interpretation of the question and have that
 interpretation verified before anything runs.
 
@@ -57,7 +65,14 @@ interpretation verified before anything runs.
 Your code is compiled first. If it does not compile, nothing runs and you get the
 compiler errors back. Read them closely -- they are precise about what is wrong,
 and the last line of a multi-part error is usually the specific cause. Fix and
-resubmit.
+resubmit.`
+    : `Declaring \`T\` states the row shape you expect back.
+
+## What happens when you submit
+
+Your code runs directly. If it fails -- a syntax error, an unknown name, a
+database error -- you get the error back as the tool result. Fix and resubmit.`
+}
 
 ## Guidance
 
