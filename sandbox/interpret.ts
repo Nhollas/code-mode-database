@@ -6,95 +6,59 @@ import * as schema from "../src/db/schema.ts";
 import { createDb } from "../src/db/client.ts";
 import { OPERATORS } from "./runtime.ts";
 
-// The executor: an AST-walking interpreter. Agent code is never handed to a JS
-// engine -- it is parsed, and each node is evaluated by this file. The agent's
-// program can only ever touch what the environment map contains: there is no
-// `fetch`, no `process`, no globalThis to escape to, because the only world
-// that exists is the one built in `baseEnv()`.
-//
-// The interpreter deliberately implements a small statement/expression subset
-// (the shape of a Drizzle query, not JavaScript-the-language); anything outside
-// it fails with UnsupportedNodeError naming the construct, so eval runs double
-// as a survey of what the subset actually needs to be. Its correctness is its
-// security boundary -- see the README's limitations section.
-//
-// The walker itself is synchronous and Effect-free on purpose: wrapping every
-// node evaluation in an Effect would add allocation per step without changing
-// what can go wrong. Effect owns the boundary instead -- every failure mode is
-// a tagged error on `interpret`'s error channel, never a thrown exception.
-
 const MAX_STEPS = 100_000;
 
-// Reaching a real prototype chain would be an escape hatch out of the
-// capability model (e.g. `db.constructor` is `Function`).
 const BLOCKED_PROPS = new Set(["constructor", "__proto__", "prototype"]);
 
-// Safe host globals agent code plausibly reaches for (`mapWith(Number)`).
 const SAFE_GLOBALS = { Number, String, Boolean, Math, JSON, Date, Array, Object };
 
 const CONSTRUCTIBLE: ReadonlySet<unknown> = new Set([Date, Array, Object]);
 
-// Facts about JS semantics that the type system cannot state, each written
-// once as a type guard instead of scattered through the walker as casts.
-// These three guards are the entire bridge from `unknown` values to doing
-// something with them; every other narrowing in this file is compiler-checked.
-
-/** Every non-nullish JS value supports property reads (primitives box). */
 function isIndexable(value: unknown): value is Record<PropertyKey, unknown> {
   return value !== null && value !== undefined;
 }
 
-/** Any function value may be applied to arbitrary arguments and `this` -- which is what an interpreter does. */
 function isCallable(value: unknown): value is (this: unknown, ...args: unknown[]) => unknown {
   return typeof value === "function";
 }
 
-/** The allow-listed constructors accept whatever argument lists JS hands them. */
 function isConstructible(value: unknown): value is new (...args: unknown[]) => unknown {
   return CONSTRUCTIBLE.has(value);
 }
 
-/** ToPropertyKey: JS coerces every non-symbol key to a string. */
 function toPropertyKey(key: unknown): PropertyKey {
   return typeof key === "string" || typeof key === "number" || typeof key === "symbol"
     ? key
     : String(key);
 }
 
-/** Spread mirrors JS arrays only; the subset produces no other iterables. */
 function toSpread(value: unknown): unknown[] {
   if (!Array.isArray(value)) throw new TypeError("only arrays can be spread");
   return value;
 }
 
-/** The source did not parse. Cannot happen after the typecheck gate; kept honest anyway. */
 export class ParseError extends Data.TaggedError("ParseError")<{
   readonly message: string;
 }> {}
 
-/** The code used a construct outside the interpreter's deliberate subset. */
 export class UnsupportedNodeError extends Data.TaggedError("UnsupportedNodeError")<{
   readonly message: string;
   readonly nodeType: string;
   readonly offset: number;
 }> {}
 
-/** The code tried something the capability model forbids (prototype access, constructors). */
 export class SandboxViolation extends Data.TaggedError("SandboxViolation")<{
   readonly message: string;
 }> {}
 
-/** The step budget was exhausted before evaluation finished. */
 export class StepBudgetExceeded extends Data.TaggedError("StepBudgetExceeded")<{
   readonly message: string;
 }> {}
 
-/** The file evaluated but never provided `export default query<T>(...)`. */
 export class NoDefaultExport extends Data.TaggedError("NoDefaultExport")<{
   readonly message: string;
 }> {}
 
-/** Ordinary JS/Drizzle/SQLite failure while evaluating or running the query. */
 export class QueryRuntimeError extends Data.TaggedError("QueryRuntimeError")<{
   readonly name: string;
   readonly message: string;
@@ -115,10 +79,7 @@ const unsupported = (node: acorn.Node) =>
     offset: node.start,
   });
 
-/** Tagged errors thrown inside the walker pass through; anything else was a JS-level failure. */
 function toInterpretError(error: unknown): InterpretError {
-  // This instanceof list mirrors the InterpretError union above; the two are
-  // declared side by side so a new error class is added to both at once.
   if (
     error instanceof ParseError ||
     error instanceof UnsupportedNodeError ||
@@ -135,10 +96,6 @@ function toInterpretError(error: unknown): InterpretError {
   });
 }
 
-// Drizzle reports a failed statement as "Failed query: <sql>" and hangs the
-// actual SQLite complaint ("no such column: x") off `cause`. Dropping the chain
-// leaves the agent with the statement and no reason for the rejection, so the
-// diagnosis it most needs is the part it never sees.
 const MAX_CAUSE_DEPTH = 4;
 
 function withCauses(error: Error): string {
@@ -147,7 +104,6 @@ function withCauses(error: Error): string {
 
   for (let depth = 0; depth < MAX_CAUSE_DEPTH && current !== undefined && current !== null; depth++) {
     const message = current instanceof Error ? current.message : String(current);
-    // Drizzle nests the same error twice in some paths; a repeat adds noise only.
     if (message && !parts.includes(message)) parts.push(message);
     current = current instanceof Error ? current.cause : undefined;
   }
@@ -164,8 +120,6 @@ function lookup(scope: Scope, name: string): unknown {
   throw new ReferenceError(`${name} is not defined`);
 }
 
-// The interpreter lives in the host process, so the database handle must be
-// reused across calls rather than reopened per call.
 const dbCache = new Map<string | undefined, ReturnType<typeof createDb>>();
 
 function baseEnv(dbPath?: string): Map<string, unknown> {
@@ -182,14 +136,6 @@ function baseEnv(dbPath?: string): Map<string, unknown> {
   return env;
 }
 
-/**
- * Interprets typechecked agent source and yields the awaited default export.
- *
- * Every way this can go wrong is a tagged error on the error channel:
- * parse failures, constructs outside the subset, capability violations, an
- * exhausted step budget, a missing default export, and plain runtime failures
- * from the query itself.
- */
 export function interpret(
   source: string,
   opts: { dbPath?: string } = {},
@@ -213,7 +159,6 @@ export function interpret(
   });
 }
 
-/** Walks the program and returns the (not yet awaited) default export. */
 function evaluate(program: acorn.Program, dbPath?: string): unknown {
   let steps = 0;
   const tick = (node: acorn.Node) => {
@@ -293,8 +238,6 @@ function evaluate(program: acorn.Program, dbPath?: string): unknown {
       case "Identifier":
         return lookup(s, node.name);
       case "TemplateLiteral": {
-        // quasis and expressions interleave: quasis[i], then expressions[i],
-        // ending on the final quasi (expressions is one element shorter).
         let out = "";
         node.quasis.forEach((q, i) => {
           out += q.value.cooked ?? "";
@@ -387,9 +330,6 @@ function evaluate(program: acorn.Program, dbPath?: string): unknown {
         if (node.left.type === "PrivateIdentifier") throw unsupported(node.left);
         const l = evalExpr(node.left, s);
         const r = evalExpr(node.right, s);
-        // Operands are checked, not coerced: the typecheck gate already rejects
-        // mixed-type arithmetic, so anything failing here evaded that gate and
-        // deserves a loud TypeError rather than JS coercion semantics.
         switch (node.operator) {
           case "===":
             return l === r;

@@ -5,13 +5,6 @@ import { Console, Effect } from "effect";
 import { DB_PATH } from "./client.ts";
 import fixtures from "../../data/fixtures.json" with { type: "json" };
 
-// Rebuilds data/shop.db from the checked-in fixture rows, so the database is
-// byte-identical on every rebuild. Comparing agent runs is only meaningful if
-// the answers are stable. The fixtures were generated once and are now plain
-// data; edit data/fixtures.json directly if the dataset needs to change.
-
-// Widened: the inferred per-table shapes would make generic column iteration a
-// type error, and the seeder treats every table the same way.
 const rows: Record<string, Array<Record<string, string | number | null>>> = fixtures;
 
 const program = Effect.gen(function* () {
