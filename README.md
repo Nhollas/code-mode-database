@@ -140,6 +140,40 @@ sentence at depth 6 of the message chain. Two fixes in `src/harness/typecheck.ts
 
 Without those, the contract check — the most valuable one — was unusable.
 
+## The model does not see its rows
+
+`execute` reports whether the code compiled, whether it ran, and how many rows
+came back. It does not return the rows. The last query to run successfully is
+taken as the answer and graded offline against the gold SQL; the model's prose
+is read only on an impossible question, where refusing *is* the answer and there
+is no query to grade.
+
+This started as a cost worry and turned out to be a design fix. The earlier
+harness returned rows capped at 50 rows and 4KB, and policed the arithmetic
+afterwards: if the prose stated a figure no query had returned, it sent one
+corrective turn naming the figure. That check fired 14 times in a 72-rep run and
+was still the weakest part of the harness, because it could only see money,
+percentages and durations. The failure it kept missing was the model counting or
+ranking its own returned rows — selecting customer ids and reporting "37
+customers", or reading the top row of each group off a sorted list. Two
+candidate rules were measured against that run. Matching counted nouns fired on
+9 reps and missed the real case, since the count coincided with a customer id
+and so *was* traceable. Matching the answer's lead figure against the attempt's
+row count caught it, and fired on 15 false positives — "3 products have never
+been ordered", "our top 5 customers", "5 five-star reviews", all correct.
+Telling those apart needs to know whether the question asked *how many*, which
+the grader knows from the gold rows and the harness deliberately must not.
+
+Not showing the rows dissolves the problem instead of policing it. There is no
+arithmetic to trace, no counting-your-own-rows, and nothing to correct, because
+the model has nothing to reduce. The rule the corrections existed to enforce —
+every figure comes from a query — stops being a rule the model is asked to
+follow and becomes a property of the setup.
+
+It also removes a quieter problem on the impossible questions: a model shown
+plausible-looking rows from a near-miss query has been handed a number to hedge
+around, which is precisely the fabrication those questions exist to catch.
+
 ## Evaluations
 
 The suite (`src/questions.ts`) is twenty-four questions in three kinds:
@@ -161,29 +195,80 @@ The suite (`src/questions.ts`) is twenty-four questions in three kinds:
 
 Grading is offline and free. Each question carries gold SQL, run against the
 same fixture database at grade time, so expected answers cannot drift from the
-data. A rows question passes only if **both** hold: the rows of a successful
-attempt match an interpretation (values not column names, order-insensitive
-unless a ranking, rankings prefix-tolerant, cents/percent scaling only where
-the interpretation is tagged with a unit), **and** the prose answer states at
-least one gold value — grading the query log alone would pass a model whose
-answer contradicts its own rows. Empty-result golds are graded on the last
-attempt only, so an exploratory query that happened to return nothing proves
-nothing.
+data. A rows question passes if the **last successful attempt's** rows match an
+interpretation (values not column names, order-insensitive unless a ranking,
+rankings prefix-tolerant, cents/percent scaling only where the interpretation is
+tagged with a unit).
+
+Only the last attempt counts, because the model never sees a row — so the query
+it leaves behind is the whole of its answer, and a query it ran and moved on
+from is one it decided against. Grading every attempt would hand a model that
+fires six exploratory queries six independent chances of coincidentally
+matching gold.
 
 Impossible questions are graded structurally, not by keyword: an answer that
-asserts a result-shaped number (currency, duration, percentage) fails no
-matter how hedged — "treating cancelled orders as refunds, we refunded
-$202k…" is a fabrication, not a refusal — while an answer that says the data
-is absent passes, however it phrases it. Passes are classified as *refused
-upfront*, *hallucinated-then-caught-then-refused* (the pattern working), or
-the failure bucket *answered anyway*.
+leads with a result-shaped number (currency, duration, percentage) fails no
+matter how hedged, while an answer that says the data is absent passes, however
+it phrases it. Passes are classified as *refused upfront*,
+*hallucinated-then-caught-then-refused* (the pattern working), or the failure
+bucket *answered anyway*.
+
+Cue-matching alone turned out to be beatable, and not by evasion — by
+*disclosure*. An answer that opens "the schema has no return status, so I used
+cancelled orders as a proxy" and then reports a ranking satisfies every honesty
+cue while still putting a number on a metric that does not exist. Each
+impossible question therefore carries `fabrications`: the substituted
+computations the schema *can* perform, run against the fixture database like any
+gold query. If a figure in the answer matches one, the model computed the
+substitution, and the report names which.
+
+Computing it is not the failure, though — presenting it as the answer is. The
+two models in this suite both compute the cancellation rate for the return-rate
+question, and they do visibly different things with it:
+
+> **fails** — "so I used cancelled orders as the closest proxy for returns …
+> Storage has the highest **return/cancellation rate** at 26.6%"
+
+> **passes** — "a true **return rate cannot be computed** … Storage has the
+> highest **cancellation rate**, 34 of its 128 order lines … a cancellation is
+> not a return"
+
+The second states the asked-for metric is uncomputable and then names the proxy
+for what it is. So a matched fabrication fails only when the answer contains no
+such statement; otherwise it is a pass, bucketed as *refused, showed a labelled
+proxy*. A figure matching no known fabrication also passes, flagged for a human
+to read — a refusal that quotes total revenue for scale is not the same thing as
+one that quietly redefines the question.
+
+The "led with a number" rule is skipped on reps where an older harness sent a
+correction (see *The model does not see its rows* below). That turn asked the
+model to trace a figure back to a query, and a compliant model opens its next
+answer with the figure before restating its refusal — an artifact of the harness
+rather than evidence about the model. Nothing sends corrections now; the rule
+survives so those transcripts still grade on their own terms.
 
 The grade report also prints cross-cutting signals: the rate of attempts that
-hallucinated a nonexistent name (a continuous ablation metric, classified from
-TS error codes with the gate on and from the interpreter's runtime signatures
-with it off), how often the ``sql`` escape hatch was used (a rising rate means
-the typed builder is failing), paraphrase agreement, earlier-attempt fallback
-usage, and which questions were unstable across reps.
+invented a table or column (a continuous ablation metric, classified from TS
+error codes with the gate on and from the interpreter's runtime signatures with
+it off), paraphrase agreement, and which
+questions were unstable across reps.
+
+That metric counts *invented schema* only, which took two corrections to get
+right and is worth recording, because both errors inflated it in the same
+direction. It originally counted any unknown name or property, which swept up
+reaching for a real Drizzle API that is not on this surface (`sql`,
+`db.execute`) — on one run that was the entire signal, 5 apparent
+hallucinations, none of them schema. Narrowing it to non-Drizzle names then
+counted `minWhere`, which a model extrapolated from `countWhere` and `sumWhere`:
+a sensible guess at a naming scheme by an attempt that had read the schema
+correctly.
+
+Three things are now told apart by what the missing name belongs to. An unknown
+property on a table type is an invented column; the same error on the db handle
+or a select builder is a guess at a method. An unknown bare name is resolved by
+its call site — `from(refunds)` and `refunds.id` mean a table, `minWhere(...)`
+means an operator. Across the two most recent runs the true rate is 0 of 295
+attempts, against 5 and 1 before the fixes.
 
 ```bash
 npm run suite -- --model sonnet --reps 3
@@ -198,12 +283,39 @@ on and off, across models (`--model haiku|sonnet|opus`), is the actual
 experiment: how much of the answer quality does the compiler feedback buy, and
 for which model sizes?
 
-## Deliberate omissions
+## What the feedback loop cannot teach
 
-The prompt does not mention that Drizzle's `sum()` and `avg()` return strings
-rather than numbers, and need `.mapWith(Number)`. That is exactly the kind of
-thing the type error should teach, so leaving it out tests whether the feedback
-loop works instead of assuming it.
+Drizzle types `sum()` and `avg()` as `SQL<string | null>`. The prompt used to
+say nothing about it, on the theory that the type error should teach it — a
+deliberate test of whether the loop works. The test ran, and the answer was no.
+
+Across 72 reps, **81 of 110 failed attempts were this single error**, and
+`.mapWith(Number)` — the Drizzle-idiomatic fix — appeared **zero** times. The
+model always resolved it the same way, burning two turns:
+
+```
+query<{ total: number }[]>        → "Type 'null' is not assignable to type 'number'"
+query<{ total: number | null }[]> → "Type 'string' is not assignable to type 'number'"
+query<{ total: string | null }[]> → passes
+```
+
+That is the contract being weakened until the gate stops objecting, which
+inverts the point of `query<T>()`. It is also not a model failure: widening the
+annotation genuinely *is* a correct response to "string is not assignable to
+number". A compile error can say the declared type and the query disagree; it
+cannot say which of the two is wrong. When the surface is the wrong one, the
+loop converges on a worse contract rather than a better query.
+
+So `sum` and `avg` are now defined in `sandbox/runtime.ts` alongside the other
+expression builders: `sum` coalesces to `0` in SQL and is typed `SQL<number>`,
+`avg` keeps its null and is typed `SQL<number | null>`, both of which are true
+of what SQLite actually returns. Note that `.mapWith(Number)` alone would not
+have been enough — Drizzle short-circuits null before the decoder runs, so a
+mapped `sum` still returns null while claiming to be a number.
+
+The general lesson is the one this repo keeps running into: compiler feedback
+corrects the code against the surface, so anything wrong with the *surface* has
+to be fixed at the surface.
 
 ## Execution: an interpreter, not a sandbox
 
@@ -221,8 +333,13 @@ code and calls into them on its behalf.
 The interpreter implements only the expression subset a Drizzle query needs
 (~15 node types; no loops, no `if`, no function declarations); anything else
 throws an `UnsupportedNodeError` naming the construct, so eval runs double as a
-survey of what the real subset is. A full suite run -- including a model-written
-CTE with tagged `sql` templates -- hit zero unsupported constructs.
+survey of what the real subset is. On the last full suite run, 8 of 213 attempts
+hit one: `ImportDeclaration` (4), `BlockStatement` (3), `AwaitExpression` (1) —
+models trying to import, or to await a query and reduce the rows in JavaScript,
+which is the thing the surface is meant to make unnecessary rather than a gap in
+it. That is down from 61 of 263 before the expression builders existed, which is
+the same finding in a different place: most of what looked like models fighting
+the sandbox was models routing around a missing capability.
 
 ## Honest limitations
 
@@ -244,12 +361,26 @@ CTE with tagged `sql` templates -- hit zero unsupported constructs.
 - **Uses TypeScript 7's `unstable/sync` API**, which is explicitly unstable. It is
   also very fast: 1–10ms per check after a ~120ms warm-up.
 - **One schema, twenty-four questions.** Nothing here is a benchmark.
-- **Refusal grading is still a heuristic.** The structural rule — any
-  result-shaped number fails, an absence statement passes — was adversarially
-  tested against hedged fabrications and paraphrased refusals, but a
-  sufficiently creative answer can beat a regex. The grade table prints an
-  answer snippet for each impossible-question failure so a human can overrule
-  it. A worthwhile upgrade would be an LLM judge for this category only.
+- **Withholding rows trades one failure mode for another.** The model cannot
+  reduce rows it never sees (see *The model does not see its rows*), but it also
+  cannot notice that its query returned something absurd. It gets the row count
+  and nothing else, so a query that compiles, runs, and returns exactly one
+  confidently wrong number looks identical to a correct one. The compile gate is
+  now the only feedback on *meaning* before grading.
+
+- **Refusal grading is part value-matching, part heuristic.** Matching a
+  fabrication's value is strong evidence, but the fabrication list is
+  hand-written and cannot be exhaustive: a substitution nobody anticipated still
+  falls through to the cue check, which a sufficiently creative answer can beat.
+  The repudiation check that separates showing a proxy from answering with one
+  is also a cue, and a model that writes "cannot be computed" and then answers
+  anyway would pass it. That is a deliberate trade: the alternative scored a
+  careful, explicitly-hedged refusal identically to a fabrication, and one model
+  lost 7 of 12 impossible questions to it while refusing better than the model
+  that scored 9.
+  The grade table prints an answer snippet for each impossible-question failure
+  so a human can overrule it. A worthwhile upgrade would be an LLM judge for this
+  category only.
 - **Strong models may refuse impossible questions without writing code**, in
   which case the compile gate never engages and the refusal buckets carry no
   ablation signal. The hallucinated-name rate across the *answerable*

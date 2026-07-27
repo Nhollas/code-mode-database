@@ -1,8 +1,14 @@
 import { sqliteTable, integer, text } from "drizzle-orm/sqlite-core";
 
-// This file is shown to the agent verbatim as its description of the data model.
-// It is the single source of truth: the prompt, the typechecker, and the runtime
-// all read the same definitions, so the agent's map cannot drift from the territory.
+// The single source of truth for the data model: the prompt, the typechecker and
+// the runtime all read these definitions, so the agent's map cannot drift from
+// the territory.
+//
+// Everything from the first `export` down is shown to the agent verbatim, so the
+// column comments below are agent-facing documentation and should read as such.
+// This header is not, and must not become a hint: it says which tables are
+// deliberately absent, and an agent told that would score the impossible
+// questions by reading the prompt rather than by reasoning about the schema.
 //
 // Money is stored in integer cents throughout. There is deliberately no `refunds`
 // table -- questions about refunds are the control case for hallucinated columns.

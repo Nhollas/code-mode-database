@@ -9,10 +9,13 @@ import { gradeFile } from "./eval/grade.ts";
 
 // The one entry point:
 //   node src/cli.ts "<question>"           ask one question, showing every attempt
-//   node src/cli.ts --suite [filter] [--model m] [--reps n] [--no-typecheck]
+//   node src/cli.ts --suite [filter] [--model m] [--reps n]
 //                                          run the question set, write a transcript
 //   node src/cli.ts --grade <file...>      grade suite transcripts, spending no tokens
 //   node src/cli.ts --diagnostics          print what the agent sees for canned broken queries
+//
+// Both `ask` and `--suite` accept the condition flags in CONDITION_FLAGS below,
+// each of which relaxes one harness default for ablation runs.
 
 const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
@@ -35,7 +38,7 @@ const requireDatabase = Effect.suspend(() =>
 
 // --- ask one question, attempts shown live ---------------------------------
 
-function askOne(question: string, typecheck: boolean) {
+function askOne(question: string, conditions: Conditions) {
   const badge: Record<string, string> = {
     ok: green("ok"),
     "type-error": red("type error"),
@@ -47,7 +50,7 @@ function askOne(question: string, typecheck: boolean) {
 
     const result = yield* ask(question, {
       model: yield* MODEL,
-      typecheck,
+      ...conditions,
       onAttempt: (attempt) =>
         Effect.gen(function* () {
           yield* Console.log(dim("─".repeat(72)));
@@ -57,11 +60,9 @@ function askOne(question: string, typecheck: boolean) {
           yield* Console.log(dim("─".repeat(72)));
           yield* Console.log(attempt.code.trim());
           yield* Console.log(dim("· · ·"));
-          // Successful results are already summarised in the final answer; failures
-          // are the interesting part, so show those in full.
-          const body =
-            attempt.outcome === "ok" ? attempt.result.split("\n").slice(0, 8).join("\n") : attempt.result;
-          yield* Console.log(dim(body));
+          // A successful result is now a one-line "ran, N rows"; failures are the
+          // interesting part and are already short. Both print in full.
+          yield* Console.log(dim(attempt.result));
           yield* Console.log("");
         }),
     });
@@ -69,11 +70,34 @@ function askOne(question: string, typecheck: boolean) {
     yield* Console.log(dim("═".repeat(72)));
     yield* Console.log(`${bold("A:")} ${result.answer}\n`);
 
+    // The answer the grader will read is the last successful query's rows, which
+    // the model itself never saw. Printing them is the whole point of running a
+    // question by hand -- otherwise the prose above is the only visible output,
+    // and on an answerable question it is not the result.
+    const finalOk = result.attempts.filter((a) => a.outcome === "ok").at(-1);
+    if (finalOk?.rows !== undefined) {
+      yield* Console.log(bold(`Rows (attempt ${finalOk.n}, the graded one):`));
+      yield* Console.log(dim(JSON.stringify(finalOk.rows, null, 2)));
+      yield* Console.log("");
+    }
+
     const failed = result.attempts.filter((a) => a.outcome !== "ok").length;
+    if (result.stopReason && result.stopReason !== "complete") {
+      yield* Console.log(
+        yellow(
+          `stopped early: ${result.stopReason}` +
+            (result.stopDetail ? ` (${result.stopDetail})` : "") +
+            " — no final answer",
+        ),
+      );
+    }
     yield* Console.log(
       dim(
         `${result.attempts.length} attempt(s), ${failed} rejected before running · ` +
           `${result.turns} turns · ${(result.wallMs / 1000).toFixed(1)}s` +
+          ((result.corrections ?? 0) > 0
+            ? ` · ${result.corrections} correction(s) for ${result.correctedFigures?.join(", ")}`
+            : "") +
           (result.costUsd !== undefined ? ` · $${result.costUsd.toFixed(4)}` : ""),
       ),
     );
@@ -82,27 +106,86 @@ function askOne(question: string, typecheck: boolean) {
 
 // --- run the whole question set --------------------------------------------
 
-interface SuiteOptions {
+/**
+ * The harness conditions an eval arm can vary. Defaults are the strict arm:
+ * compile gate on, and a turn budget wide enough to recover from a few compiler
+ * errors but not to grind indefinitely.
+ */
+interface Conditions {
+  typecheck: boolean;
+  maxTurns: number;
+  timeoutMs: number;
+}
+
+const STRICT: Conditions = {
+  typecheck: true,
+  maxTurns: 10,
+  timeoutMs: 180_000,
+};
+
+/** Nullary flags: each relaxes one default. */
+const CONDITION_FLAGS: Record<string, (c: Conditions) => void> = {
+  "--no-typecheck": (c) => void (c.typecheck = false),
+};
+
+/** Flags taking a positive-integer value. */
+const CONDITION_VALUES: Record<string, (c: Conditions, n: number) => void> = {
+  "--max-turns": (c, n) => void (c.maxTurns = n),
+  "--timeout": (c, n) => void (c.timeoutMs = n * 1000),
+};
+
+/**
+ * Applies condition flags in place and returns the arguments that were not
+ * conditions, so each caller can parse its own remaining flags.
+ */
+function takeConditions(
+  args: string[],
+  into: Conditions,
+): Effect.Effect<string[], UsageError> {
+  return Effect.gen(function* () {
+    const rest: string[] = [];
+    for (let i = 0; i < args.length; i++) {
+      const arg = args[i];
+      const nullary = CONDITION_FLAGS[arg];
+      const valued = CONDITION_VALUES[arg];
+      if (nullary) {
+        nullary(into);
+      } else if (valued) {
+        const raw = args[++i];
+        const n = Number(raw);
+        if (!Number.isInteger(n) || n < 1) {
+          return yield* new UsageError({
+            message: `${arg} wants a positive integer, got "${raw}"`,
+          });
+        }
+        valued(into, n);
+      } else {
+        rest.push(arg);
+      }
+    }
+    return rest;
+  });
+}
+
+interface SuiteOptions extends Conditions {
   filter?: string;
   model?: string;
   reps: number;
-  typecheck: boolean;
 }
 
-/** `--suite [filter] [--model m] [--reps n] [--no-typecheck]` */
+/** `--suite [filter] [--model m] [--reps n] [conditions]` */
 function parseSuiteArgs(args: string[]): Effect.Effect<SuiteOptions, UsageError> {
   return Effect.gen(function* () {
-    const opts: SuiteOptions = { reps: 1, typecheck: true };
-    for (let i = 0; i < args.length; i++) {
-      const arg = args[i];
-      if (arg === "--no-typecheck") {
-        opts.typecheck = false;
-      } else if (arg === "--model") {
-        opts.model = args[++i];
+    const opts: SuiteOptions = { reps: 1, ...STRICT };
+    const rest = yield* takeConditions(args, opts);
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--model") {
+        opts.model = rest[++i];
       } else if (arg === "--reps") {
-        const n = Number(args[++i]);
+        const n = Number(rest[++i]);
         if (!Number.isInteger(n) || n < 1) {
-          return yield* new UsageError({ message: `--reps wants a positive integer, got "${args[i]}"` });
+          return yield* new UsageError({ message: `--reps wants a positive integer, got "${rest[i]}"` });
         }
         opts.reps = n;
       } else if (arg.startsWith("--")) {
@@ -128,9 +211,16 @@ function runSuite(opts: SuiteOptions) {
 
     // MODEL from the environment still works; the flag wins when both are given.
     const model = opts.model ?? (yield* MODEL);
-    const config = { model: model ?? "sonnet", typecheck: opts.typecheck, reps: opts.reps };
+    const config = {
+      model: model ?? "sonnet",
+      typecheck: opts.typecheck,
+      maxTurns: opts.maxTurns,
+      timeoutMs: opts.timeoutMs,
+      reps: opts.reps,
+    };
     yield* Console.log(
-      `\nmodel=${config.model} typecheck=${config.typecheck} reps=${config.reps} · ${selected.length} question(s)`,
+      `\nmodel=${config.model} typecheck=${config.typecheck} ` +
+        `maxTurns=${config.maxTurns} timeout=${config.timeoutMs / 1000}s reps=${config.reps} · ${selected.length} question(s)`,
     );
 
     // Runs are independent (each execute typechecks its own scratch file), so
@@ -144,12 +234,21 @@ function runSuite(opts: SuiteOptions) {
       specs,
       ({ question, rep }) => {
         const label = opts.reps > 1 ? ` (rep ${rep}/${opts.reps})` : "";
-        return ask(question.text, { model, typecheck: opts.typecheck }).pipe(
+        return ask(question.text, {
+          model,
+          typecheck: opts.typecheck,
+          maxTurns: opts.maxTurns,
+          timeoutMs: opts.timeoutMs,
+        }).pipe(
           Effect.tap((result) => {
             const rejected = result.attempts.filter((a) => a.outcome === "type-error").length;
+            const stopped =
+              result.stopReason && result.stopReason !== "complete"
+                ? ` ${yellow(`[${result.stopReason}]`)}`
+                : "";
             return Console.log(
               `[${question.kind}] ${question.id}${label}: ${result.attempts.length} attempt(s), ` +
-                `${rejected} rejected by the compiler, ${(result.wallMs / 1000).toFixed(1)}s`,
+                `${rejected} rejected by the compiler, ${(result.wallMs / 1000).toFixed(1)}s${stopped}`,
             );
           }),
           Effect.map((result): AskResult | undefined => result),
@@ -199,16 +298,33 @@ function runSuite(opts: SuiteOptions) {
       );
     }
     yield* Console.log("-".repeat(74));
+    const corrections = allRuns.reduce((sum, r) => sum + (r.corrections ?? 0), 0);
     yield* Console.log(
       `${allRuns.length} run(s) · ${firstTryClean} compiled first try · ` +
-        `${everRejected} hit a type error · ${recovered} of those recovered · $${totalCost.toFixed(4)}`,
+        `${everRejected} hit a type error · ${recovered} of those recovered · ` +
+        `${corrections} correction(s) · $${totalCost.toFixed(4)}`,
     );
+
+    // Recorded, not dropped: these reps are graded as failures. Reported here
+    // because a high count means the turn budget is the binding constraint, and
+    // the pass rates should be read as "within this budget".
+    const stopped = allRuns.filter((r) => r.stopReason && r.stopReason !== "complete");
+    if (stopped.length > 0) {
+      const byReason = [...new Set(stopped.map((r) => r.stopReason))]
+        .map((reason) => `${stopped.filter((r) => r.stopReason === reason).length} ${reason}`)
+        .join(", ");
+      yield* Console.log(yellow(`${stopped.length} run(s) stopped early (${byReason}) — graded as failures`));
+    }
 
     const outFile = yield* Effect.sync(() => {
       const outDir = join(PROJECT_ROOT, "runs");
       mkdirSync(outDir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const suffix = `${config.model}${config.typecheck ? "" : "-no-typecheck"}`;
+      // Non-default conditions go in the filename so two arms of the same
+      // ablation cannot be mistaken for reps of each other later.
+      const suffix =
+        config.model +
+        (config.typecheck ? "" : "-no-typecheck");
       const file = join(outDir, `${stamp}-${suffix}.json`);
       writeFileSync(file, JSON.stringify({ ranAt: stamp, config, results }, null, 2));
       return file;
@@ -310,15 +426,22 @@ const program = Effect.gen(function* () {
     }
   } else {
     const words = [first ?? "", ...rest].filter((w) => w !== "");
-    const typecheck = !words.includes("--no-typecheck");
-    const question = words.filter((w) => w !== "--no-typecheck").join(" ").trim();
+    const conditions: Conditions = { ...STRICT };
+    const question = (yield* takeConditions(words, conditions)).join(" ").trim();
     if (!question) {
       return yield* new UsageError({
-        message: `usage: node src/cli.ts "<question>" [--no-typecheck] | --suite [id-filter] [--model m] [--reps n] [--no-typecheck] | --grade <file...> | --diagnostics`,
+        message:
+          `usage: node src/cli.ts "<question>" [conditions]\n` +
+          `       node src/cli.ts --suite [id-filter] [--model m] [--reps n] [conditions]\n` +
+          `       node src/cli.ts --grade <file...>\n` +
+          `       node src/cli.ts --diagnostics\n\n` +
+          `conditions: ${Object.keys(CONDITION_FLAGS).join(" ")} ` +
+          `${Object.keys(CONDITION_VALUES).join(" <n> ")} <n>\n` +
+          `defaults:   maxTurns=${STRICT.maxTurns} timeout=${STRICT.timeoutMs / 1000}s`,
       });
     }
     yield* requireDatabase;
-    yield* askOne(question, typecheck);
+    yield* askOne(question, conditions);
   }
 });
 

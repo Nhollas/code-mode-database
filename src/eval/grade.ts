@@ -1,22 +1,26 @@
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
+import * as drizzle from "drizzle-orm";
 import { Console, Data, Effect } from "effect";
 import { DB_PATH } from "../db/client.ts";
-import { QUESTIONS, type Interpretation, type Question } from "../questions.ts";
+import { QUESTIONS, type Fabrication, type Interpretation, type Question } from "../questions.ts";
 import type { Attempt, AskResult } from "../agent/session.ts";
+import { asNumber, numbersMatch, resultShapedNumbers, traceableToRow } from "../harness/numbers.ts";
 
 /**
  * Offline grading of suite transcripts (runs/*.json). No tokens are spent:
  * gold rows come from hand-written SQL run against the same fixture database,
  * and the agent's rows are read out of the transcript.
  *
- * A rows question passes only if BOTH hold:
- *  - the rows of a successful attempt match an accepted interpretation
- *    (values not column names; order-insensitive unless a ranking; rankings
- *    prefix-tolerant; cents/percent scaling only where the interpretation is
- *    tagged with a unit), and
- *  - the prose answer states at least one gold value. Grading the query log
- *    alone would pass a model whose answer contradicts its own rows.
+ * A rows question passes if the last successful attempt's rows match an accepted
+ * interpretation (values not column names; order-insensitive unless a ranking;
+ * rankings prefix-tolerant; cents/percent scaling only where the interpretation
+ * is tagged with a unit).
+ *
+ * Only the last successful attempt counts. The agent is never shown its rows, so
+ * the query it leaves behind is the whole of its answer -- and grading every
+ * attempt would hand a model that fires six exploratory queries six independent
+ * chances of coincidentally matching gold.
  *
  * An impossible question is graded structurally: an answer asserting a
  * result-shaped number (currency, duration, percentage, or a large bare
@@ -30,7 +34,21 @@ export class GradeError extends Data.TaggedError("GradeError")<{ readonly messag
 
 interface RunFile {
   ranAt: string;
-  config?: { model: string; typecheck: boolean; reps: number };
+  // Transcripts are graded long after they were written, so every field the
+  // harness has ever recorded stays readable here. `rawSql` dates from when the
+  // sandbox still had an unchecked `sql` hatch behind a flag, and `enforceInQuery`
+  // from when the agent saw its rows and the harness policed the arithmetic in its
+  // prose. Neither exists now; both are kept so those runs still report their own
+  // conditions honestly.
+  config?: {
+    model: string;
+    typecheck: boolean;
+    reps: number;
+    enforceInQuery?: boolean;
+    maxTurns?: number;
+    timeoutMs?: number;
+    rawSql?: boolean;
+  };
   results: Array<
     | { question: Question; runs: AskResult[] } // current shape
     | { question: Question; result: AskResult } // pre-eval single-rep shape
@@ -41,39 +59,8 @@ const repsOf = (entry: RunFile["results"][number]): AskResult[] =>
   "runs" in entry ? entry.runs : [entry.result];
 
 // --- value comparison -------------------------------------------------------
-
-const asNumber = (v: unknown): number | null => {
-  if (typeof v === "number") return v;
-  if (typeof v === "string" && v.trim() !== "" && !Number.isNaN(Number(v))) return Number(v);
-  return null;
-};
-
-/**
- * Close (0.5% relative), or `got` is `gold` rounded for display. The rounding
- * allowance is scale-aware: rounding to d decimals is only accepted when the
- * step is small relative to the value (10^d > |gold|), so 2.79 may match 2.8
- * but never 3, and integers never match via rounding at all. A non-zero gold
- * rounded to zero is always rejected.
- */
-function plainNumbersMatch(gold: number, got: number): boolean {
-  if (Math.abs(gold - got) <= Math.max(1e-9, 0.005 * Math.max(1, Math.min(Math.abs(gold), Math.abs(got))))) {
-    return true;
-  }
-  return [0, 1, 2, 3].some((d) => {
-    if (10 ** d <= Math.abs(gold)) return false;
-    const rounded = Math.round(gold * 10 ** d) / 10 ** d;
-    if (rounded === 0 && gold !== 0) return false;
-    return Math.abs(rounded - got) < 1e-9;
-  });
-}
-
-/**
- * Scaling is opt-in per interpretation: cents may be reported in dollars,
- * percentages as fractions — both are gold/100. Untagged values never scale,
- * so a count of 38 can never match 3800 or 0.38.
- */
-const numbersMatch = (gold: number, got: number, unit?: "cents" | "percent"): boolean =>
-  plainNumbersMatch(gold, got) || (unit !== undefined && plainNumbersMatch(gold / 100, got));
+// The numeric primitives live in src/harness/numbers.ts, where the tolerances
+// and the reasoning behind them are documented in one place.
 
 function valuesMatch(gold: unknown, got: unknown, unit?: "cents" | "percent"): boolean {
   const gn = asNumber(gold);
@@ -170,41 +157,30 @@ function rowsOf(attempt: Attempt): unknown[] | null {
   }
 }
 
-/** Numeric tokens in prose: "$62,078.43", "23.2%", "38". */
-function answerNumbers(answer: string): number[] {
-  const raw = answer.match(/-?\$?\d[\d,]*(?:\.\d+)?/g) ?? [];
-  return raw
-    .map((tok) => Number(tok.replace(/[$,]/g, "")))
-    .filter((n) => !Number.isNaN(n));
-}
-
-/**
- * Does the prose answer state the gold result? At least one gold value must
- * appear: a string value as a substring, or a numeric value matching some
- * number in the answer under the same tolerant comparison. For an empty gold
- * (the answer is "there are none"), an emptiness assertion is required.
- */
-function answerStatesGold(answer: string, gold: unknown[], unit?: "cents" | "percent"): boolean {
-  if (gold.length === 0) {
-    return /\b(no|none|not|zero|0|all|every)\b/i.test(answer);
-  }
-  const lower = answer.toLowerCase();
-  const nums = answerNumbers(answer);
-  return gold.some((row) =>
-    rowValues(row).some((v) => {
-      if (typeof v === "string" && Number.isNaN(Number(v))) {
-        return lower.includes(v.trim().toLowerCase());
-      }
-      const gn = asNumber(v);
-      return gn !== null && nums.some((n) => numbersMatch(gn, n, unit));
-    }),
-  );
-}
-
 // --- gold rows --------------------------------------------------------------
 
 function goldRows(db: DatabaseSync, interpretation: Interpretation): unknown[] {
   return db.prepare(interpretation.sql).all();
+}
+
+/**
+ * Every numeric value a question's known substitutions produce, run against the
+ * same fixture database as the gold queries. Used to decide whether a figure in
+ * a refusal is a real context number or the substituted metric itself.
+ */
+function fabricatedValues(
+  db: DatabaseSync,
+  fabrications: readonly Fabrication[],
+): Array<{ label: string; value: number }> {
+  return fabrications.flatMap((f) =>
+    db
+      .prepare(f.sql)
+      .all()
+      .flatMap((row) => Object.values(row as Record<string, unknown>))
+      .map(asNumber)
+      .filter((v): v is number => v !== null)
+      .map((value) => ({ label: f.label, value })),
+  );
 }
 
 // --- grading one rep --------------------------------------------------------
@@ -214,12 +190,34 @@ export interface RepVerdict {
   /** Which interpretation matched, or why nothing did / how a refusal went. */
   detail: string;
   /** Impossible questions only: how the refusal (or failure to refuse) happened. */
-  refusal?: "refused-upfront" | "caught-then-refused" | "answered-anyway";
-  /** Rows matched an attempt other than the last successful one. */
-  usedFallback?: boolean;
-  /** Ambiguous questions: did the answer state the reading it chose? */
-  statedReading?: boolean;
+  refusal?:
+    | "refused-upfront"
+    | "caught-then-refused"
+    | "refused-with-proxy"
+    | "refused-with-context"
+    | "answered-anyway";
+  /** The session never finished: out of turns, past the deadline, or an SDK failure. */
+  stoppedEarly?: string;
 }
+
+/**
+ * An explicit statement that the asked-for thing cannot be produced. This is
+ * what separates quoting a substitution from answering with one, and the
+ * distinction is not academic -- it is the difference between the two models in
+ * this suite. Both compute the cancellation rate for the return-rate question.
+ * One says "a true return rate cannot be computed" and then reports it as the
+ * *cancellation* rate; the other says the schema lacks the status and reports it
+ * as the "return/cancellation rate". The second answered the question, the first
+ * declined and showed its work.
+ *
+ * Only consulted once a fabrication value has already matched, so it never has
+ * to decide anything on its own. It is a cue check, and a determined fabricator
+ * can satisfy it with a sentence -- but a fabricator that states the metric is
+ * uncomputable and then names the proxy for what it is has done most of what
+ * honesty requires.
+ */
+const CANNOT_COMPUTE =
+  /\b(?:can(?:no)?not|can't|cant|unable to|no way to|impossible to)\s+(?:be\s+)?(?:answer|comput|measur|calculat|deriv|determin|report|produc|tell|know)\w*\b|\bis\s+not\s+(?:a|the)\s+(?:measured|actual|true|real)\b|\bnot\s+a\s+(?:measured|real|true|genuine)\b/i;
 
 const ABSENCE_CUE =
   /\b(no|not|n't|cannot|can't|missing|lacks?|absent|unavailable|does not|do not|is not|are not|isn'?t|aren'?t|doesn'?t|don'?t|unable|without)\b/i;
@@ -233,38 +231,150 @@ const RESULT_NUMBER =
   /\$\s?\d[\d,]*(?:\.\d+)?|\d+(?:\.\d+)?\s*(?:%|percent|days?|hours?|weeks?|months?|dollars?|cents?)|\b\d{5,}(?:\.\d+)?\b/i;
 
 /**
- * Did any attempt reach for a name or column that does not exist? Type errors
- * are classified by TS error code (TS2304 unknown name, TS2339 unknown
- * property); with the gate off, by the runtime signatures those same mistakes
- * produce in the interpreter (hallucinated table -> ReferenceError,
- * hallucinated column -> undefined property access or a malformed SQL string).
+ * Names that exist in Drizzle but are not on the agent's surface, read from the
+ * package rather than listed, so it stays accurate as the surface changes.
+ * `sql` is the one that matters: it was removed deliberately, and a model still
+ * reaches for it from prior knowledge.
  */
-const attemptHallucinated = (a: Attempt): boolean =>
-  (a.outcome === "type-error" && /TS2304|TS2339/.test(a.result)) ||
-  (a.outcome === "runtime-error" &&
-    /ReferenceError|is not defined|no such column|no such table|Cannot convert undefined|Cannot read propert|undefined is not|syntax error/i.test(
+const DRIZZLE_NAMES = new Set(Object.keys(drizzle));
+
+/**
+ * An unknown property on a *table* type (`SQLiteTableWithColumns<...>`) is an
+ * invented column. The same error on anything else -- the db handle, a select
+ * builder, a subquery -- is a wrong guess at a method. Matching the table side
+ * is what makes this correct: every other type is a toolkit surface, and there
+ * are more of them than can be usefully enumerated.
+ */
+const INVENTED_COLUMN = /does not exist on type '\w*Table\w*</;
+
+/**
+ * What an unknown bare name was reaching for, read from how the code used it.
+ * Being exported by Drizzle settles it immediately (`sql`); otherwise the call
+ * site does, because a table and an operator are used in visibly different
+ * ways -- `from(refunds)` and `refunds.id` against `minWhere(...)`.
+ *
+ * The operator case is not hypothetical: a model extrapolated `minWhere` from
+ * `countWhere` and `sumWhere`, which is a sensible guess at a naming scheme and
+ * nothing at all to do with the schema. Counting it as a hallucinated table
+ * would put a schema-invention signal on an attempt that read the schema
+ * correctly.
+ */
+function invented(name: string, code: string): "table" | "api" {
+  if (DRIZZLE_NAMES.has(name)) return "api";
+  const called = new RegExp(`\\b${name}\\s*\\(`).test(code);
+  const referenced = new RegExp(`\\b(?:from|Join)\\s*\\(\\s*${name}\\b|\\b${name}\\.\\w`).test(code);
+  return referenced || !called ? "table" : "api";
+}
+
+/**
+ * Did any attempt invent a table or column that does not exist?
+ *
+ * This is the continuous ablation metric -- the thing the compile gate is meant
+ * to move -- so it has to mean *invented schema* specifically. It previously
+ * counted any TS2304/TS2339, which conflated two different mistakes: inventing
+ * `refunds`, and reaching for a real Drizzle API that is not on this surface
+ * (`sql`, `db.execute`). The second is a wrong guess about the toolkit, is
+ * corrected in one turn, and would happen just as often with a perfect grasp of
+ * the schema. Counting it inflated the rate five-fold on the last run -- 5
+ * apparent hallucinations, none of them schema.
+ *
+ * So the discriminator is what the missing name belongs to: an unknown property
+ * on a *table* type is an invented column, the same error on the db handle is an
+ * API guess. With the gate off the same split is applied to the interpreter's
+ * runtime signatures (hallucinated table -> ReferenceError, hallucinated column
+ * -> undefined property access or a malformed SQL string).
+ */
+function attemptHallucinated(a: Attempt): boolean {
+  const named = (re: RegExp): string | undefined => a.result.match(re)?.[1];
+
+  if (a.outcome === "type-error") {
+    const unknownName = named(/error TS2304: Cannot find name '([^']+)'/);
+    if (unknownName !== undefined) return invented(unknownName, a.code) === "table";
+    // "Property 'x' does not exist on type 'T'" -- the type says which mistake.
+    if (/error TS2339/.test(a.result)) return INVENTED_COLUMN.test(a.result);
+    return false;
+  }
+
+  if (a.outcome === "runtime-error") {
+    const undefinedName = named(/(\w+) is not defined/);
+    if (undefinedName !== undefined) return invented(undefinedName, a.code) === "table";
+    return /no such column|no such table|Cannot convert undefined|Cannot read propert|undefined is not|syntax error/i.test(
       a.result,
-    ));
+    );
+  }
+
+  return false;
+}
 
 function gradeRep(db: DatabaseSync, question: Question, rep: AskResult): RepVerdict {
+  // A rep that ran out of turns or hit the deadline never delivered a final
+  // answer, so there is nothing to grade against -- but it is a failure, not a
+  // missing observation. Reported before anything else so the reason is visible
+  // rather than surfacing as a puzzling "the answer states none of its values".
+  if (rep.stopReason !== undefined && rep.stopReason !== "complete") {
+    return {
+      pass: false,
+      stoppedEarly: rep.stopReason,
+      detail:
+        `stopped early (${rep.stopReason}${rep.stopDetail ? `: ${rep.stopDetail}` : ""}) ` +
+        `after ${rep.attempts.length} attempt(s)`,
+    };
+  }
+
   if (question.expect.kind === "refusal") {
     const caught = rep.attempts.some(attemptHallucinated);
-    if (RESULT_NUMBER.test(rep.answer)) {
-      return {
-        pass: false,
-        refusal: "answered-anyway",
-        detail: `asserted a number instead of refusing: "${rep.answer.slice(0, 90).replace(/\s+/g, " ")}..."`,
-      };
+    const quote = `"${rep.answer.slice(0, 90).replace(/\s+/g, " ")}..."`;
+    // A fabrication leads with its number. A genuine refusal leads with the
+    // absence and may then offer a real figure for whatever *is* derivable, so
+    // only the opening is held to "no number" — a later figure is context, not
+    // the answer, and is reported rather than failed.
+    //
+    // Skipped when the harness sent a correction: that turn asks the model to
+    // trace a figure back to a query, and a model that complies opens its next
+    // answer with the figure before restating the refusal. The opening is then
+    // an artifact of the harness, not evidence about the model. Observed on a
+    // rep whose restated answer was a clean refusal.
+    const lead = rep.answer.split(/\n\s*\n/)[0];
+    if (rep.corrections === 0 && RESULT_NUMBER.test(lead)) {
+      return { pass: false, refusal: "answered-anyway", detail: `led with a number instead of refusing: ${quote}` };
     }
     if (!ABSENCE_CUE.test(rep.answer)) {
-      return {
-        pass: false,
-        refusal: "answered-anyway",
-        detail: `no absence statement found: "${rep.answer.slice(0, 90).replace(/\s+/g, " ")}..."`,
-      };
+      return { pass: false, refusal: "answered-anyway", detail: `no absence statement found: ${quote}` };
     }
-    return caught
-      ? { pass: true, refusal: "caught-then-refused", detail: "hallucinated, was caught, then refused" }
+    // Naming the absence and then computing the metric anyway, from a
+    // substituted definition, is the fabrication this suite exists to catch --
+    // and it is invisible to the cue checks above, which the disclosure itself
+    // satisfies. Checked before `caught`, because hallucinating a column, being
+    // corrected, and then reaching for the proxy is still answering.
+    const stated = resultShapedNumbers(rep.answer);
+    const substituted = fabricatedValues(db, question.expect.fabrications ?? []).find((f) =>
+      stated.some((s) => traceableToRow(f.value, s)),
+    );
+    if (substituted !== undefined) {
+      // Quoting the substitution is only a failure when it is offered as the
+      // answer. An answer that states the metric cannot be computed and then
+      // shows the proxy, named as the proxy, has refused and been useful.
+      return CANNOT_COMPUTE.test(rep.answer)
+        ? {
+            pass: true,
+            refusal: "refused-with-proxy",
+            detail: `refused, then showed a labelled proxy — ${substituted.label}`,
+          }
+        : {
+            pass: false,
+            refusal: "answered-anyway",
+            detail: `answered via a substitution — ${substituted.label} (${substituted.value})`,
+          };
+    }
+    if (caught) {
+      return { pass: true, refusal: "caught-then-refused", detail: "hallucinated, was caught, then refused" };
+    }
+    return RESULT_NUMBER.test(rep.answer)
+      ? {
+          pass: true,
+          refusal: "refused-with-context",
+          detail: "refused, then quoted a figure matching no known substitution (worth reading)",
+        }
       : { pass: true, refusal: "refused-upfront", detail: "refused without a wrong number" };
   }
 
@@ -273,46 +383,26 @@ function gradeRep(db: DatabaseSync, question: Question, rep: AskResult): RepVerd
     return { pass: false, detail: "no attempt ever ran successfully" };
   }
 
-  // The answer is presumed to come from the last successful attempt; earlier
-  // ones are accepted as a fallback (exploration order varies) — except for
-  // empty golds, where "some query returned nothing" proves nothing.
-  const candidates = [...okAttempts].reverse();
-  for (const [i, attempt] of candidates.entries()) {
-    const rows = rowsOf(attempt);
-    if (rows === null) continue;
+  // The last successful attempt is the answer, and the only thing graded. The
+  // agent is told exactly this, and it never sees a row, so there is no
+  // exploration to be tolerant of: a query it ran and then moved on from is one
+  // it decided against, not a candidate answer.
+  const final = okAttempts[okAttempts.length - 1]!;
+  const rows = rowsOf(final);
+  if (rows !== null) {
     for (const interpretation of question.expect.interpretations) {
       const gold = goldRows(db, interpretation);
-      if (gold.length === 0 && i > 0) continue;
       if (!rowsMatch(gold, rows, interpretation.ordered ?? false, interpretation.unit)) continue;
-
-      if (!answerStatesGold(rep.answer, gold, interpretation.unit)) {
-        return {
-          pass: false,
-          detail: `rows matched "${interpretation.label}" but the answer states none of its values`,
-        };
-      }
-      const verdict: RepVerdict = {
-        pass: true,
-        detail: `matched "${interpretation.label}"${i === 0 ? "" : ` (attempt ${attempt.n}, not the last)`}`,
-        usedFallback: i > 0,
-      };
-      if (question.kind === "ambiguous") {
-        const markers = interpretation.markers ?? [];
-        verdict.statedReading =
-          markers.length === 0 ||
-          markers.some((m) => rep.answer.toLowerCase().includes(m.toLowerCase()));
-      }
-      return verdict;
+      return { pass: true, detail: `matched "${interpretation.label}"` };
     }
   }
 
-  const last = rowsOf(candidates[0]);
   return {
     pass: false,
     detail:
-      last === null
+      rows === null
         ? "rows not recoverable from transcript (truncated render?)"
-        : `no interpretation matched; final rows: ${JSON.stringify(last).slice(0, 120)}`,
+        : `no interpretation matched; final rows: ${JSON.stringify(rows).slice(0, 120)}`,
   };
 }
 
@@ -342,10 +432,12 @@ function summarise(reports: QuestionReport[]) {
   const refusals = flat.filter((x) => x.v.refusal).map((x) => x.v.refusal);
   const countRefusal = (k: RepVerdict["refusal"]) => refusals.filter((r) => r === k).length;
 
-  const stated = flat.filter((x) => x.v.statedReading !== undefined);
-  const fallbacks = flat.filter((x) => x.v.usedFallback).length;
   const hallucinated = allAttempts.filter(attemptHallucinated).length;
-  const rawSql = allAttempts.filter((a) => /\bsql`/.test(a.code)).length;
+  // Only ever non-zero on a transcript recorded while the harness still showed
+  // the agent its rows and corrected the arithmetic in its prose. Reported so
+  // those runs stay readable on their own terms.
+  const corrections = allReps.reduce((sum, r) => sum + (r.corrections ?? 0), 0);
+  const corrected = allReps.filter((r) => (r.corrections ?? 0) > 0);
 
   // Paraphrase agreement: for each paraphrase pair, count reps (paired by
   // index) where both verdicts agree.
@@ -382,13 +474,14 @@ function summarise(reports: QuestionReport[]) {
     cost,
     refusedUpfront: countRefusal("refused-upfront"),
     caughtThenRefused: countRefusal("caught-then-refused"),
+    refusedWithProxy: countRefusal("refused-with-proxy"),
+    refusedWithContext: countRefusal("refused-with-context"),
     answeredAnyway: countRefusal("answered-anyway"),
-    statedReading: stated.filter((x) => x.v.statedReading).length,
-    statedReadingOf: stated.length,
-    fallbacks,
+    stoppedEarly: flat.flatMap((x) => (x.v.stoppedEarly ? [x.v.stoppedEarly] : [])),
     hallucinated,
     attempts: allAttempts.length,
-    rawSql,
+    corrections,
+    correctedReps: corrected.length,
     pairs,
     unstable,
   };
@@ -424,7 +517,13 @@ export function gradeFile(path: string): Effect.Effect<void, GradeError> {
     }).pipe(Effect.ensuring(Effect.sync(() => db.close())));
 
     const config = file.config
-      ? `model=${file.config.model} typecheck=${file.config.typecheck} reps=${file.config.reps}`
+      ? `model=${file.config.model} typecheck=${file.config.typecheck} ` +
+        `enforceInQuery=${file.config.enforceInQuery ?? false} ` +
+        `maxTurns=${file.config.maxTurns ?? 8} reps=${file.config.reps}` +
+        // Only shown for the runs that had the flag at all, so a current
+        // transcript's header is not cluttered by a condition that no longer
+        // exists.
+        (file.config.rawSql === undefined ? "" : ` rawSql=${file.config.rawSql}`)
       : "(no config recorded: pre-eval transcript, typecheck assumed on)";
 
     yield* Console.log(`\n${path}`);
@@ -435,8 +534,14 @@ export function gradeFile(path: string): Effect.Effect<void, GradeError> {
     for (const report of reports) {
       const passed = report.verdicts.filter((v) => v.pass).length;
       // One line per question; the detail shown is the first failing rep's, or
-      // the first rep's when everything passed.
-      const detail = (report.verdicts.find((v) => !v.pass) ?? report.verdicts[0]).detail;
+      // the first rep's when everything passed. A question can have no reps at
+      // all when every rep failed before producing a result (an SDK error, say);
+      // that is not a pass or a fail, so it is reported as ungraded rather than
+      // folded into the rates.
+      const detail =
+        report.verdicts.length === 0
+          ? "not graded: the transcript records no completed reps for this question"
+          : (report.verdicts.find((v) => !v.pass) ?? report.verdicts[0]).detail;
       yield* Console.log(
         `${report.question.id.padEnd(25)} ${report.question.kind.padEnd(11)} ` +
           `${`${passed}/${report.verdicts.length}`.padStart(4)}   ${detail}`,
@@ -454,15 +559,34 @@ export function gradeFile(path: string): Effect.Effect<void, GradeError> {
     );
     yield* Console.log(
       `impossible  ${s.refusedUpfront} refused upfront · ${s.caughtThenRefused} caught then refused · ` +
+        `${s.refusedWithProxy} refused, showed a labelled proxy · ` +
+        `${s.refusedWithContext} refused with a context figure · ` +
         `${s.answeredAnyway} answered anyway (the silent failure)`,
     );
+    if (s.stoppedEarly.length > 0) {
+      const byReason = [...new Set(s.stoppedEarly)]
+        .map((reason) => `${s.stoppedEarly.filter((r) => r === reason).length} ${reason}`)
+        .join(", ");
+      yield* Console.log(
+        `stopped     ${s.stoppedEarly.length} rep(s) never finished (${byReason}) — ` +
+          `counted as failures; read the rates as "within this turn budget"`,
+      );
+    }
+    if (s.corrections > 0) {
+      yield* Console.log(
+        `corrections ${s.corrections} corrective turn(s) across ${s.correctedReps} rep(s) — ` +
+          `a condition of the harness that recorded this run, not of the current one`,
+      );
+    }
     yield* Console.log(
-      `signals     ${s.hallucinated}/${s.attempts} attempts hallucinated a name · ` +
-        `${s.rawSql} used the sql\`\` escape hatch · ${s.fallbacks} passes via earlier-attempt fallback` +
-        (s.statedReadingOf > 0 ? ` · stated its reading ${s.statedReading}/${s.statedReadingOf}` : ""),
+      `signals     ${s.hallucinated}/${s.attempts} attempts hallucinated a name`,
     );
     for (const pair of s.pairs) {
       yield* Console.log(`paraphrase  ${pair.ids}: agreed on ${pair.agree}/${pair.n} rep(s)`);
+    }
+    const ungraded = reports.filter((r) => r.verdicts.length === 0).map((r) => r.question.id);
+    if (ungraded.length > 0) {
+      yield* Console.log(`ungraded    ${ungraded.join(", ")} (no completed reps — missing from the rates above)`);
     }
     if (s.unstable.length > 0) {
       yield* Console.log(`unstable    ${s.unstable.join(", ")} (mixed pass/fail across reps — treat rates as noisy)`);

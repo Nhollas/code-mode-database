@@ -58,9 +58,18 @@ declare global {
   const avg: Ops["avg"];
   const min: Ops["min"];
   const max: Ops["max"];
+  const countWhere: Ops["countWhere"];
+  const sumWhere: Ops["sumWhere"];
 
-  /** Raw SQL escape hatch. Prefer the builder; this is unchecked. */
-  const sql: Ops["sql"];
+  // --- arithmetic ---
+  const add: Ops["add"];
+  const sub: Ops["sub"];
+  const mul: Ops["mul"];
+  const div: Ops["div"];
+
+  // --- dates ---
+  const yearMonth: Ops["yearMonth"];
+  const daysBetween: Ops["daysBetween"];
 
   /**
    * Declares the shape the query is expected to produce, and runs it.

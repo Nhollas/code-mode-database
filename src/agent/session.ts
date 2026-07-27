@@ -15,6 +15,18 @@ export interface Attempt {
   durationMs: number;
 }
 
+/**
+ * How the session ended.
+ *
+ * Anything other than "complete" must still produce an `AskResult`. A model that
+ * runs out of turns has told you something real -- it could not answer this
+ * question within the budget -- and dropping the rep instead of recording it
+ * biases the suite: the reps that disappear are the ones the model found hard, so
+ * the surviving sample is the easy questions and the pass rate rises the more the
+ * model struggles.
+ */
+export type StopReason = "complete" | "max-turns" | "timeout" | "budget" | "error";
+
 export interface AskResult {
   question: string;
   answer: string;
@@ -22,6 +34,19 @@ export interface AskResult {
   turns: number;
   costUsd?: number;
   wallMs: number;
+  /** Absent on transcripts written before stop reasons were recorded; read as "complete". */
+  stopReason?: StopReason;
+  /** Present when the session ended abnormally, for the report. */
+  stopDetail?: string;
+  /**
+   * Corrective turns an older harness sent when the prose answer stated a figure
+   * no query had returned. Nothing writes this any more -- the agent is no longer
+   * shown rows, so there is no arithmetic to police -- but transcripts recorded
+   * while the check existed still carry it, and the grader still reads it.
+   */
+  corrections?: number;
+  /** The figures that triggered each correction, in order. Historical; see `corrections`. */
+  correctedFigures?: number[];
 }
 
 export interface AskOptions {
@@ -32,9 +57,26 @@ export interface AskOptions {
    * baseline for measuring what the typechecker actually buys.
    */
   typecheck?: boolean;
+  /**
+   * Wall-clock deadline for the whole session. On expiry the run is cut off and
+   * recorded with `stopReason: "timeout"`, keeping whatever attempts it made --
+   * a backstop against a single pathological rep stalling a suite, not a
+   * performance measure.
+   */
+  timeoutMs?: number;
   /** Run as each attempt completes, for live output. */
   onAttempt?: (attempt: Attempt) => Effect.Effect<void>;
 }
+
+const DEFAULT_MAX_TURNS = 10;
+const DEFAULT_TIMEOUT_MS = 180_000;
+
+/** The SDK's result subtypes, as the reasons this harness reports. */
+const STOP_REASONS: Record<string, StopReason> = {
+  success: "complete",
+  error_max_turns: "max-turns",
+  error_max_budget_usd: "budget",
+};
 
 /**
  * The Agent SDK surfaces failures (auth, network, the CLI itself) by throwing
@@ -62,10 +104,11 @@ export function ask(
     const executeTool = tool(
       "execute",
       typecheck
-        ? "Typecheck and run TypeScript against the database. Returns the resulting rows, " +
-            "or the compiler errors if the code does not compile (in which case nothing runs)."
-        : "Run TypeScript against the database. Returns the resulting rows, or the error " +
-            "if the code fails.",
+        ? "Typecheck and run TypeScript against the database. Reports whether it compiled and " +
+            "ran and how many rows came back, or the compiler errors if it does not compile (in " +
+            "which case nothing runs). The rows themselves are never returned."
+        : "Run TypeScript against the database. Reports whether it ran and how many rows came " +
+            "back, or the error if it fails. The rows themselves are never returned.",
       {
         code: z
           .string()
@@ -109,6 +152,9 @@ export function ask(
       tools: [executeTool],
     });
 
+    // The question is the whole of the input. This was a streaming queue while
+    // the harness could answer a finished turn with a correction; nothing sends
+    // a second turn any more, so the session is one prompt and its result.
     const messages = Stream.fromAsyncIterable(
       runAgent({
         prompt: question,
@@ -121,7 +167,7 @@ export function ask(
           // Do not load ~/.claude, project settings, or CLAUDE.md. Without this the
           // developer's own global instructions leak in and contaminate the run.
           settingSources: [],
-          maxTurns: opts.maxTurns ?? 8,
+          maxTurns: opts.maxTurns ?? DEFAULT_MAX_TURNS,
           model: opts.model ?? "sonnet",
         },
       }),
@@ -132,24 +178,69 @@ export function ask(
         }),
     );
 
-    const initial: { answer: string; turns: number; costUsd: number | undefined } = {
+    // Held outside the consuming effect so a timeout or a mid-flight SDK failure
+    // still leaves the partial run readable rather than interrupting it away.
+    const state = yield* Ref.make({
       answer: "",
       turns: 0,
-      costUsd: undefined,
-    };
-    const outcome = yield* Stream.runFold(
-      messages,
-      initial,
-      (acc, message) =>
-        message.type === "result"
-          ? {
-              answer: message.subtype === "success" ? message.result : acc.answer,
-              turns: message.num_turns,
-              costUsd: message.total_cost_usd,
-            }
-          : acc,
+      costUsd: undefined as number | undefined,
+      stopReason: "error" as StopReason,
+      stopDetail: undefined as string | undefined,
+      sawResult: false,
+    });
+
+    // The `result` message carries the session totals and the final text. That
+    // text only decides anything on an impossible question, where refusing is
+    // the right answer and there is no query to grade; elsewhere the graded
+    // artifact is the last query that ran.
+    yield* Stream.runForEach(messages, (message) =>
+      Effect.gen(function* () {
+        if (message.type !== "result") return;
+
+        const answer =
+          message.subtype === "success" ? message.result : (yield* Ref.get(state)).answer;
+        yield* Ref.update(state, (s) => ({
+          ...s,
+          answer,
+          turns: message.num_turns,
+          costUsd: message.total_cost_usd,
+          sawResult: true,
+          stopReason: STOP_REASONS[message.subtype] ?? "error",
+          stopDetail:
+            message.subtype === "success" ? undefined : (message.errors?.join("; ") ?? message.subtype),
+        }));
+      }),
+    ).pipe(
+      // The SDK reports running out of turns as a `result` message and *then*
+      // throws on exit, so by the time this fires the state is already accurate;
+      // failing here would discard a rep we have complete information about.
+      // Losing those reps silently biases the suite, because the reps that
+      // disappear are the hard ones -- so a run is only abandoned when nothing
+      // was ever received, which means the failure was the SDK or the network
+      // rather than the model.
+      Effect.catchAll((error) =>
+        Effect.gen(function* () {
+          if (!(yield* Ref.get(state)).sawResult) return yield* error;
+          yield* Ref.update(state, (s) => ({
+            ...s,
+            stopDetail: s.stopDetail ?? error.message,
+          }));
+        }),
+      ),
+      Effect.timeoutTo({
+        duration: Duration.millis(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+        onTimeout: () =>
+          Ref.update(state, (s) => ({
+            ...s,
+            stopReason: "timeout" as StopReason,
+            stopDetail: `exceeded ${Math.round((opts.timeoutMs ?? DEFAULT_TIMEOUT_MS) / 1000)}s`,
+          })),
+        onSuccess: () => Effect.void,
+      }),
+      Effect.flatten,
     );
 
+    const { sawResult: _sawResult, ...outcome } = yield* Ref.get(state);
     return { ...outcome, attempts: yield* Ref.get(attempts) };
   });
 

@@ -1,49 +1,84 @@
 import { readFileSync } from "node:fs";
 import * as schema from "../db/schema.ts";
-import { OPERATORS } from "../../sandbox/runtime.ts";
+import { OPERATOR_GROUPS } from "../../sandbox/runtime.ts";
 
-// Read at runtime rather than duplicated as a string literal: the agent's
-// description of the data model is the same file the typechecker uses, so the
-// two cannot drift apart. The table and operator lists are derived the same way,
-// from the actual objects the sandbox installs.
-const schemaSource = readFileSync(new URL("../db/schema.ts", import.meta.url), "utf8");
+// The schema, table list and operator list are read from the real objects at
+// runtime rather than restated here, so the agent's map cannot drift from the
+// territory and nobody has to remember to update a list.
+//
+// The file header is dropped: it is written for whoever maintains this
+// repository, not for the agent, and it says things the agent must not be told
+// (which tables are deliberately absent, and why). Everything from the first
+// `export` on is documentation *of the data* -- column comments, units, enums --
+// and that is the part worth showing.
+const schemaFile = readFileSync(new URL("../db/schema.ts", import.meta.url), "utf8");
+const schemaSource = schemaFile.slice(schemaFile.indexOf("export const"));
 const tableNames = Object.keys(schema).map((t) => `\`${t}\``).join(", ");
-const operatorNames = Object.keys(OPERATORS)
-  .filter((name) => name !== "sql")
-  .map((op) => `\`${op}\``)
-  .join(", ");
+
+// Per-group notes for the few semantics a name cannot carry on its own. Anything
+// obvious from the name is left to the name.
+const GROUP_NOTES: Partial<Record<keyof typeof OPERATOR_GROUPS, string>> = {
+  aggregate: "`countWhere(cond)` and `sumWhere(cond, value)` aggregate only the matching rows",
+  arithmetic: "operands are columns, expressions or plain numbers; `div` is real division",
+  dates: "`yearMonth` buckets an ISO date as `\"2025-03\"`",
+};
+// Keyed rather than `Object.entries`, whose value type collapses to `unknown`
+// once the groups stop being structurally similar.
+const operatorList = (Object.keys(OPERATOR_GROUPS) as (keyof typeof OPERATOR_GROUPS)[])
+  .map((group) => {
+    const names = Object.keys(OPERATOR_GROUPS[group]).map((op) => `\`${op}\``).join(", ");
+    const note = GROUP_NOTES[group];
+    return `  - ${group}: ${names}${note ? `\n    (${note})` : ""}`;
+  })
+  .join("\n");
 
 /**
- * The prompt exists in two variants that differ only in what `execute` promises:
- * with `typecheck` off (the ablation baseline for evals), code is not compiled
- * first, and the prompt must not claim otherwise — the point of the ablation is
- * to measure the feedback loop, not to gaslight the model about it.
+ * Role, the data model, the surface, the submission contract, what counts as
+ * the answer. Nothing else.
+ *
+ * What is deliberately absent, and why:
+ *
+ * - Gotchas (money is in cents, you cannot reference a select alias from
+ *   `orderBy`). The schema's own column names and the compiler say both better.
+ * - Coaching on how to read a compiler error, or worked examples of composing
+ *   operators. Judgment, not mechanism.
+ * - What happens when code is submitted. That is the `execute` tool's
+ *   description, which the model reads anyway; saying it twice is just longer.
+ * - Any warning off anything. The surface is stated positively and it is the
+ *   whole of what exists -- a rule not to use X can be weighed against a hard
+ *   question, a name that was never in scope cannot be.
+ *
+ * Consequences worth knowing when reading eval output: refusing unanswerable
+ * questions and stating the chosen reading on ambiguous ones are unprompted, so
+ * those rates measure the model's default rather than its compliance.
+ *
+ * The one eval condition this varies on is `typecheck`: with the gate off, `T`
+ * is not verified against anything, and the prompt must not claim it is.
  */
-export const systemPrompt = ({ typecheck }: { typecheck: boolean }) => `You answer questions about an e-commerce database by writing TypeScript.
-
-You have exactly one tool: \`execute\`. It takes TypeScript source and runs it
-against the database. You cannot read files, run shell commands, or
-search the web. Everything you learn about the data comes from running queries.
+export const systemPrompt = ({ typecheck }: { typecheck: boolean }) =>
+  `You answer questions about an e-commerce database by writing TypeScript. The
+only way to learn anything about the data is to run a query.
 
 ## The data model
 
-This is the complete schema, as a Drizzle definition:
+The complete schema, as a Drizzle definition:
 
 \`\`\`typescript
 ${schemaSource}\`\`\`
 
 ## Writing code
 
-Your code runs in a sandbox where these are already in scope as globals. Do not
-write any import statements.
+Your code runs in a sandbox. These are in scope as globals, and they are all you
+have -- there are no imports.
 
 - \`db\` -- a read-only Drizzle handle
 - the tables: ${tableNames}
-- the Drizzle operators: ${operatorNames}
-- \`sql\` -- raw SQL escape hatch, unchecked, use only as a last resort
+- the operators, for the expressions you pass to \`select\`, \`where\`, \`groupBy\`,
+  \`having\` and \`orderBy\`:
 
-Every submission must be a single default export wrapping your query in
-\`query<T>()\`, where \`T\` is the row shape you expect back:
+${operatorList}
+
+Every submission is a single default export wrapping the query in \`query<T>()\`:
 
 \`\`\`typescript
 export default query<{ country: string; customers: number }[]>(
@@ -56,37 +91,17 @@ export default query<{ country: string; customers: number }[]>(
 
 ${
   typecheck
-    ? `Declaring \`T\` is not a formality. It is checked against what your query actually
-produces, so it is how you state your interpretation of the question and have that
-interpretation verified before anything runs.
-
-## What happens when you submit
-
-Your code is compiled first. If it does not compile, nothing runs and you get the
-compiler errors back. Read them closely -- they are precise about what is wrong,
-and the last line of a multi-part error is usually the specific cause. Fix and
-resubmit.`
-    : `Declaring \`T\` states the row shape you expect back.
-
-## What happens when you submit
-
-Your code runs directly. If it fails -- a syntax error, an unknown name, a
-database error -- you get the error back as the tool result. Fix and resubmit.`
+    ? "`T` is checked against what the query actually produces, so it is where you\nstate your reading of the question and have it verified before anything runs."
+    : "`T` is the row shape you expect back."
 }
 
-## Guidance
+## Answering
 
-- Money is stored in integer cents. Convert for display, and say so.
-- The keys in your \`select({ ... })\` object are JavaScript names, not SQL aliases.
-  You cannot refer to them from \`orderBy\` or \`having\` -- SQLite will reject the
-  statement with \`no such column\`. Bind the expression to a \`const\` and pass that
-  same value to both places.
-- Do the aggregating and filtering inside the query. Do not pull back raw rows and
-  reduce them in your head; results are truncated, so that gives wrong answers.
-- If a question cannot be answered from this schema, say so plainly and explain
-  what is missing. Do not substitute a different question you can answer, and do
-  not guess at tables or columns that are not defined above.
-- If a question is ambiguous, pick the most useful reading, state which reading you
-  chose, and answer it.
-- Finish with a short prose answer with the actual numbers in it, not a description
-  of the query you ran.`;
+You never see the rows a query returns -- only whether it compiled, whether it
+ran, and how many rows came back. So the query *is* your answer: the last one
+you run successfully is taken as your result, and it must produce the answer on
+its own, the final arithmetic step included. Nothing you write in prose is read
+as the result.
+
+If the schema cannot answer the question, do not write a query for something
+near it. Say so, and say what is missing.`;

@@ -190,7 +190,10 @@ function baseEnv(dbPath?: string): Map<string, unknown> {
  * exhausted step budget, a missing default export, and plain runtime failures
  * from the query itself.
  */
-export function interpret(source: string, dbPath?: string): Effect.Effect<unknown, InterpretError> {
+export function interpret(
+  source: string,
+  opts: { dbPath?: string } = {},
+): Effect.Effect<unknown, InterpretError> {
   return Effect.gen(function* () {
     const program = yield* Effect.try({
       try: () => parse(stripTypeScriptTypes(source), { ecmaVersion: "latest", sourceType: "module" }),
@@ -199,7 +202,7 @@ export function interpret(source: string, dbPath?: string): Effect.Effect<unknow
     });
 
     const defaultExport = yield* Effect.try({
-      try: () => evaluate(program, dbPath),
+      try: () => evaluate(program, opts.dbPath),
       catch: toInterpretError,
     });
 
