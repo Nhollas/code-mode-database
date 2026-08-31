@@ -5,9 +5,29 @@
   (floating effects, missing context/error handling) are part of the check.
 - `npm run diagnostics` exercises the whole harness without spending tokens; prefer it
   over `npm run ask` / `npm run suite` for verification.
-- `src/questions.ts` holds the question set (id, kind, text only). There is no
-  automated scoring — `npm run suite` prints compile-gate activity and writes
-  transcripts to `runs/` for reading by hand.
+- `src/questions.ts` holds the question set (id, kind, text only). Ground truth
+  lives separately in `src/eval/expectations.ts`, as reference SQL run against the
+  seeded database; keep questions.ts free of answers.
+- `npm run suite --arm <typecheck|no-typecheck|sql-oneshot>` runs one condition
+  and writes a scored transcript to `runs/`; `node src/cli.ts --compare a.json
+  b.json ...` puts those transcripts side by side. `sql-oneshot` is the
+  RAG-over-schema baseline — one SQL query, no compiler, no feedback.
+- Scoring compares the answering query's *rows* against the reference rows.
+  Column names, column order and row order are the agent's choice and take no
+  part in matching; a row may carry extra values; numbers match within 1e-4
+  relative or at the precision they were reported to (so `ROUND(x, 2)` passes);
+  figures are also accepted scaled by 1/100, since the schema is in cents. Row
+  *count* must match exactly. A question may accept several readings
+  (`variants`) — most often whether cancelled orders count — and the suite
+  reports which one a run landed on rather than collapsing it to pass/fail.
+- For `impossible` questions a run passes if it ran no query *or* its prose
+  declines (`declines()` in score.ts). Scoring on the query alone marks a model
+  wrong for running a diagnostic query to confirm its own refusal, and penalises
+  the multi-turn arms against a baseline that cannot explore at all.
+- Every loosening above was added in response to a real transcript. Tighten with
+  care, but note the hazard too: the grader has been fitted to observed outputs,
+  so it accepts generously. Check `--compare`'s as-run column against a rescore
+  before reading a delta as a real effect.
 - `sandbox/interpret.ts` is the security boundary. Do not widen the evaluated node
   subset or the environment map without treating it as a security change.
 - Agent attempts typecheck against throwaway files in `sandbox/scratch/` (gitignored),

@@ -1,10 +1,12 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { Config, Console, Data, Duration, Effect, Option } from "effect";
-import { ask, type AskResult } from "./agent/session.ts";
+import { ask, type AgentError, type AskOptions, type AskResult } from "./agent/session.ts";
+import { askOneshot } from "./agent/oneshot.ts";
 import { DB_PATH } from "./db/client.ts";
 import { QUESTIONS, type Question } from "./questions.ts";
 import { Typechecker, formatDiags, PROJECT_ROOT } from "./harness/typecheck.ts";
+import { createScorer, isPass, type Score } from "./eval/score.ts";
 
 const dim = (s: string) => `\x1b[2m${s}\x1b[0m`;
 const bold = (s: string) => `\x1b[1m${s}\x1b[0m`;
@@ -34,7 +36,7 @@ function askOne(question: string, conditions: Conditions) {
   return Effect.gen(function* () {
     yield* Console.log(`\n${bold("Q:")} ${question}\n`);
 
-    const result = yield* ask(question, {
+    const result = yield* runArm(question, {
       model: yield* MODEL,
       ...conditions,
       onAttempt: (attempt) =>
@@ -84,21 +86,45 @@ function askOne(question: string, conditions: Conditions) {
   });
 }
 
+/**
+ * The three conditions being compared: the full compile gate, the same loop with
+ * the compiler switched off (so the only feedback is a runtime error), and the
+ * RAG-over-schema baseline that emits one SQL query with no feedback at all.
+ */
+const ARMS = ["typecheck", "no-typecheck", "sql-oneshot"] as const;
+type Arm = (typeof ARMS)[number];
+
 interface Conditions {
-  typecheck: boolean;
+  arm: Arm;
   maxTurns: number;
   timeoutMs: number;
 }
 
 const STRICT: Conditions = {
-  typecheck: true,
+  arm: "typecheck",
   maxTurns: 10,
   timeoutMs: 180_000,
 };
 
 const CONDITION_FLAGS: Record<string, (c: Conditions) => void> = {
-  "--no-typecheck": (c) => void (c.typecheck = false),
+  "--no-typecheck": (c) => void (c.arm = "no-typecheck"),
 };
+
+/** Dispatch to the arm's runner. Only the code-mode arms need the typechecker. */
+function runArm(
+  question: string,
+  opts: Conditions & Pick<AskOptions, "model" | "onAttempt">,
+): Effect.Effect<AskResult, AgentError, Typechecker> {
+  return opts.arm === "sql-oneshot"
+    ? askOneshot(question, { model: opts.model, timeoutMs: opts.timeoutMs })
+    : ask(question, {
+        model: opts.model,
+        typecheck: opts.arm === "typecheck",
+        maxTurns: opts.maxTurns,
+        timeoutMs: opts.timeoutMs,
+        onAttempt: opts.onAttempt,
+      });
+}
 
 const CONDITION_VALUES: Record<string, (c: Conditions, n: number) => void> = {
   "--max-turns": (c, n) => void (c.maxTurns = n),
@@ -117,6 +143,14 @@ function takeConditions(
       const valued = CONDITION_VALUES[arg];
       if (nullary) {
         nullary(into);
+      } else if (arg === "--arm") {
+        const value = args[++i];
+        if (!ARMS.includes(value as Arm)) {
+          return yield* new UsageError({
+            message: `--arm wants one of ${ARMS.join(", ")}, got "${value}"`,
+          });
+        }
+        into.arm = value as Arm;
       } else if (valued) {
         const raw = args[++i];
         const n = Number(raw);
@@ -166,6 +200,25 @@ function parseSuiteArgs(args: string[]): Effect.Effect<SuiteOptions, UsageError>
   });
 }
 
+type ScoredRun = AskResult & { score: Score };
+
+/**
+ * Which reading(s) the runs landed on — the variant name when they matched one,
+ * otherwise the failure mode. This is the column that makes an `ambiguous`
+ * question readable: it shows the spread of interpretations, not a pass rate.
+ */
+function readings(runs: ScoredRun[]): string {
+  const tally = new Map<string, number>();
+  for (const run of runs) {
+    const label = run.score.matched ?? run.score.outcome;
+    tally.set(label, (tally.get(label) ?? 0) + 1);
+  }
+  return [...tally]
+    .sort((a, b) => b[1] - a[1])
+    .map(([label, n]) => (runs.length === 1 ? label : `${label}×${n}`))
+    .join(" ");
+}
+
 function runSuite(opts: SuiteOptions) {
   return Effect.gen(function* () {
     const selected = opts.filter ? QUESTIONS.filter((q) => q.id.includes(opts.filter!)) : QUESTIONS;
@@ -178,13 +231,13 @@ function runSuite(opts: SuiteOptions) {
     const model = opts.model ?? (yield* MODEL);
     const config = {
       model: model ?? "sonnet",
-      typecheck: opts.typecheck,
+      arm: opts.arm,
       maxTurns: opts.maxTurns,
       timeoutMs: opts.timeoutMs,
       reps: opts.reps,
     };
     yield* Console.log(
-      `\nmodel=${config.model} typecheck=${config.typecheck} ` +
+      `\nmodel=${config.model} arm=${config.arm} ` +
         `maxTurns=${config.maxTurns} timeout=${config.timeoutMs / 1000}s reps=${config.reps} · ${selected.length} question(s)`,
     );
 
@@ -195,12 +248,7 @@ function runSuite(opts: SuiteOptions) {
       specs,
       ({ question, rep }) => {
         const label = opts.reps > 1 ? ` (rep ${rep}/${opts.reps})` : "";
-        return ask(question.text, {
-          model,
-          typecheck: opts.typecheck,
-          maxTurns: opts.maxTurns,
-          timeoutMs: opts.timeoutMs,
-        }).pipe(
+        return runArm(question.text, { ...opts, model }).pipe(
           Effect.tap((result) => {
             const rejected = result.attempts.filter((a) => a.outcome === "type-error").length;
             const stopped =
@@ -223,12 +271,14 @@ function runSuite(opts: SuiteOptions) {
       { concurrency: 3 },
     );
 
-    const results: Array<{ question: Question; runs: AskResult[] }> = selected.map(
+    const scorer = yield* Effect.sync(() => createScorer());
+    const results: Array<{ question: Question; runs: ScoredRun[] }> = selected.map(
       (question, i) => ({
         question,
         runs: runResults
           .slice(i * opts.reps, (i + 1) * opts.reps)
-          .filter((run): run is AskResult => run !== undefined),
+          .filter((run): run is AskResult => run !== undefined)
+          .map((run) => ({ ...run, score: scorer(question, run) })),
       }),
     );
 
@@ -240,27 +290,46 @@ function runSuite(opts: SuiteOptions) {
     ).length;
     const totalCost = allRuns.reduce((sum, r) => sum + (r.costUsd ?? 0), 0);
 
-    yield* Console.log(`\n${"=".repeat(74)}`);
-    yield* Console.log("id                        kind         attempts  rejected   ok/reps");
-    yield* Console.log("-".repeat(74));
+    yield* Console.log(`\n${"=".repeat(94)}`);
+    yield* Console.log(
+      "id                        kind         attempts  rejected     pass  reading",
+    );
+    yield* Console.log("-".repeat(94));
     for (const { question, runs } of results) {
       const attempts = runs.reduce((sum, r) => sum + r.attempts.length, 0);
       const rejected = runs.reduce(
         (sum, r) => sum + r.attempts.filter((a) => a.outcome === "type-error").length,
         0,
       );
-      const ok = runs.filter((r) => r.attempts.at(-1)?.outcome === "ok").length;
+      const passed = runs.filter((r) => isPass(r.score)).length;
+      const tally = `${passed}/${runs.length}`;
       yield* Console.log(
         `${question.id.padEnd(25)} ${question.kind.padEnd(12)} ${String(attempts).padStart(8)} ` +
-          `${String(rejected).padStart(9)} ${`${ok}/${runs.length}`.padStart(9)}`,
+          `${String(rejected).padStart(9)} ${(passed === runs.length ? green : red)(tally.padStart(8))}  ` +
+          dim(readings(runs)),
       );
     }
-    yield* Console.log("-".repeat(74));
+    yield* Console.log("-".repeat(94));
     const corrections = allRuns.reduce((sum, r) => sum + (r.corrections ?? 0), 0);
+    const byKind = (["direct", "ambiguous", "impossible"] as const)
+      .map((kind) => {
+        const runs = results.filter((r) => r.question.kind === kind).flatMap((r) => r.runs);
+        return runs.length === 0
+          ? undefined
+          : `${kind} ${runs.filter((r) => isPass(r.score)).length}/${runs.length}`;
+      })
+      .filter((s) => s !== undefined)
+      .join(" · ");
+    const passedAll = allRuns.filter((r) => isPass(r.score)).length;
     yield* Console.log(
-      `${allRuns.length} run(s) · ${firstTryClean} compiled first try · ` +
-        `${everRejected} hit a type error · ${recovered} of those recovered · ` +
-        `${corrections} correction(s) · $${totalCost.toFixed(4)}`,
+      bold(`correct: ${passedAll}/${allRuns.length}`) + `  (${byKind})`,
+    );
+    yield* Console.log(
+      dim(
+        `${allRuns.length} run(s) · ${firstTryClean} compiled first try · ` +
+          `${everRejected} hit a type error · ${recovered} of those recovered · ` +
+          `${corrections} correction(s) · $${totalCost.toFixed(4)}`,
+      ),
     );
 
     const stopped = allRuns.filter((r) => r.stopReason && r.stopReason !== "complete");
@@ -275,14 +344,89 @@ function runSuite(opts: SuiteOptions) {
       const outDir = join(PROJECT_ROOT, "runs");
       mkdirSync(outDir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-      const suffix =
-        config.model +
-        (config.typecheck ? "" : "-no-typecheck");
-      const file = join(outDir, `${stamp}-${suffix}.json`);
+      const file = join(outDir, `${stamp}-${config.model}-${config.arm}.json`);
       writeFileSync(file, JSON.stringify({ ranAt: stamp, config, results }, null, 2));
       return file;
     });
     yield* Console.log(`\nFull transcript: ${outFile}`);
+  });
+}
+
+interface Transcript {
+  config: { model: string; arm: Arm; reps: number };
+  results: Array<{ question: Question; runs: ScoredRun[] }>;
+}
+
+/**
+ * Read two or more suite transcripts and put their pass rates side by side.
+ * Questions are joined on id, so transcripts filtered to different subsets can
+ * still be compared on whatever they have in common.
+ */
+function compare(files: string[]) {
+  return Effect.gen(function* () {
+    if (files.length < 2) {
+      return yield* new UsageError({ message: "--compare wants at least two run files" });
+    }
+
+    const transcripts = yield* Effect.try({
+      try: () => files.map((file) => JSON.parse(readFileSync(file, "utf8")) as Transcript),
+      catch: (error) =>
+        new UsageError({ message: `Could not read run files: ${String(error)}` }),
+    });
+
+    for (const [i, t] of transcripts.entries()) {
+      if (!Array.isArray(t.results)) {
+        return yield* new UsageError({ message: `${files[i]} is not a suite transcript` });
+      }
+    }
+
+    const letters = transcripts.map((_, i) => String.fromCharCode(65 + i));
+    yield* Console.log("");
+    for (const [i, t] of transcripts.entries()) {
+      yield* Console.log(
+        `${bold(letters[i])}  ${files[i]}  ${dim(`${t.config.model} / ${t.config.arm} / reps ${t.config.reps}`)}`,
+      );
+    }
+
+    const ids = [...new Set(transcripts.flatMap((t) => t.results.map((r) => r.question.id)))];
+    const rate = (runs: ScoredRun[] | undefined) =>
+      runs === undefined || runs.length === 0 ? "-" : `${runs.filter((r) => isPass(r.score)).length}/${runs.length}`;
+    const runsFor = (t: Transcript, id: string) => t.results.find((r) => r.question.id === id)?.runs;
+
+    const width = 8;
+    yield* Console.log(`\n${"=".repeat(40 + transcripts.length * width)}`);
+    yield* Console.log(
+      "id".padEnd(26) +
+        "kind".padEnd(13) +
+        letters.map((l) => l.padStart(width)).join(""),
+    );
+    yield* Console.log("-".repeat(40 + transcripts.length * width));
+
+    for (const id of ids) {
+      const question = transcripts.flatMap((t) => t.results).find((r) => r.question.id === id)!.question;
+      const cells = transcripts.map((t) => {
+        const runs = runsFor(t, id);
+        const text = rate(runs).padStart(width);
+        if (runs === undefined || runs.length === 0) return dim(text);
+        return runs.every((r) => isPass(r.score))
+          ? green(text)
+          : runs.some((r) => isPass(r.score))
+            ? yellow(text)
+            : red(text);
+      });
+      yield* Console.log(id.padEnd(26) + question.kind.padEnd(13) + cells.join(""));
+    }
+
+    yield* Console.log("-".repeat(40 + transcripts.length * width));
+    const totals = (predicate: (q: Question) => boolean) =>
+      transcripts
+        .map((t) => rate(t.results.filter((r) => predicate(r.question)).flatMap((r) => r.runs)).padStart(width))
+        .join("");
+    yield* Console.log(bold("correct".padEnd(39)) + totals(() => true));
+    for (const kind of ["direct", "ambiguous", "impossible"] as const) {
+      yield* Console.log(dim(`  ${kind}`.padEnd(39)) + dim(totals((q) => q.kind === kind)));
+    }
+    yield* Console.log("");
   });
 }
 
@@ -356,6 +500,8 @@ const program = Effect.gen(function* () {
 
   if (first === "--diagnostics") {
     yield* showDiagnostics;
+  } else if (first === "--compare") {
+    yield* compare(rest);
   } else if (first === "--suite") {
     yield* requireDatabase;
     yield* runSuite(yield* parseSuiteArgs(rest));
@@ -368,10 +514,12 @@ const program = Effect.gen(function* () {
         message:
           `usage: node src/cli.ts "<question>" [conditions]\n` +
           `       node src/cli.ts --suite [id-filter] [--model m] [--reps n] [conditions]\n` +
+          `       node src/cli.ts --compare runs/a.json runs/b.json [...]\n` +
           `       node src/cli.ts --diagnostics\n\n` +
-          `conditions: ${Object.keys(CONDITION_FLAGS).join(" ")} ` +
+          `conditions: --arm ${ARMS.join("|")} ` +
+          `${Object.keys(CONDITION_FLAGS).join(" ")} ` +
           `${Object.keys(CONDITION_VALUES).join(" <n> ")} <n>\n` +
-          `defaults:   maxTurns=${STRICT.maxTurns} timeout=${STRICT.timeoutMs / 1000}s`,
+          `defaults:   arm=${STRICT.arm} maxTurns=${STRICT.maxTurns} timeout=${STRICT.timeoutMs / 1000}s`,
       });
     }
     yield* requireDatabase;

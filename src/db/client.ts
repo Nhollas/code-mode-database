@@ -19,6 +19,16 @@ function toBindable(value: unknown): null | number | bigint | string | Uint8Arra
   return String(value);
 }
 
+/** Run one raw read-only statement. Used by the SQL baseline arm and the scorer. */
+export function runSql(sql: string, path: string = DB_PATH): unknown[] {
+  const sqlite = new DatabaseSync(path, { readOnly: true });
+  try {
+    return sqlite.prepare(sql).all();
+  } finally {
+    sqlite.close();
+  }
+}
+
 export function createDb(path: string = DB_PATH, opts: { readOnly?: boolean } = {}) {
   const sqlite = new DatabaseSync(path, { readOnly: opts.readOnly ?? true });
 
